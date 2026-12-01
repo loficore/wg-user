@@ -49,6 +49,28 @@ cli() {
     ( cd "$MOD" && sh wg-user "$@" 2>&1 )
 }
 
+# cli_out <args...> — run wg-user and capture stdout only. healthcheck's
+# stdout is a single word a watchdog parses, so a case that merged the stderr
+# log lines into it could not assert the word at all.
+cli_out() {
+    ( cd "$MOD" && sh wg-user "$@" 2>/dev/null )
+}
+
+# cli_out_tmo <seconds> <args...> — cli_out with WGU_HEARTBEAT_TIMEOUT set.
+cli_out_tmo() {
+    _tmo=$1
+    shift
+    ( cd "$MOD" && WGU_HEARTBEAT_TIMEOUT="$_tmo" sh wg-user "$@" 2>/dev/null )
+}
+
+# big_log <marker> — write a >1 MiB log/wg-user.log whose first line is
+# <marker>, so the rotation cases can prove the old bytes survived instead of
+# being truncated away.
+big_log() {
+    { printf '%s\n' "$1"; dd if=/dev/zero bs=1024 count=2048 2>/dev/null | tr '\0' 'x'; } \
+        > "$MOD/log/wg-user.log"
+}
+
 # ---------- fake module root ----------
 
 printf '== building fake module root\n'
@@ -377,6 +399,162 @@ must_contain 'configtest FAILED' "$out"
 rc=0
 out=$(cli stop) || rc=$?
 [ "$rc" -eq 0 ] || fail "stop (after save-config): exit $rc, want 0
+$out"
+
+# ---------- healthcheck: the one word a watchdog parses ----------
+# A watchdog polls `wg-user healthcheck` every 5s and acts on the answer.
+# Its stdout is the whole interface: exactly one of healthy|stopped|dead|stale
+# and nothing else, with exit 0 for healthy|stopped and 1 for dead|stale.
+
+printf '== healthcheck (healthy)\n'
+# 11a. a running daemon with a fresh heartbeat.
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (before healthcheck): exit $rc, want 0
+$out"
+pid=$(cat "$MOD/run/wg-user.pid")
+daemon_pid=$pid
+now=$(date +%s)
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\ntransport_detail=wss://example.com:443\nupdated=%s\nheartbeat=%s\n' \
+    "$pid" "$now" "$now" > "$MOD/run/state"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 0 ] || fail "healthcheck (healthy): exit $rc, want 0
+$out"
+[ "$out" = healthy ] || fail "healthcheck (healthy): stdout '$out', want 'healthy'"
+lines=$(cli_out healthcheck | wc -l | tr -d ' ')
+[ "$lines" -eq 1 ] || fail "healthcheck (healthy): $lines stdout lines, want 1"
+
+# 11c. a heartbeat 120s old is stale: the daemon is up but not ticking.
+printf '== healthcheck (stale heartbeat)\n'
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\nupdated=%s\nheartbeat=%s\n' \
+    "$pid" "$now" "$((now - 120))" > "$MOD/run/state"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 1 ] || fail "healthcheck (stale): exit $rc, want 1
+$out"
+[ "$out" = stale ] || fail "healthcheck (stale): stdout '$out', want 'stale'"
+
+# 11e. WGU_HEARTBEAT_TIMEOUT overrides the 45s default: a heartbeat 10s old is
+# healthy under the default and stale under a 5s timeout. Both halves are
+# asserted, so the case proves the override is read.
+printf '== healthcheck (WGU_HEARTBEAT_TIMEOUT overrides the default)\n'
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\nupdated=%s\nheartbeat=%s\n' \
+    "$pid" "$now" "$((now - 10))" > "$MOD/run/state"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 0 ] || fail "healthcheck (10s heartbeat, default timeout): exit $rc, want 0
+$out"
+[ "$out" = healthy ] || fail "healthcheck (10s heartbeat, default timeout): stdout '$out', want 'healthy'"
+rc=0
+out=$(cli_out_tmo 5 healthcheck) || rc=$?
+[ "$rc" -eq 1 ] || fail "healthcheck (WGU_HEARTBEAT_TIMEOUT=5): exit $rc, want 1
+$out"
+[ "$out" = stale ] || fail "healthcheck (WGU_HEARTBEAT_TIMEOUT=5): stdout '$out', want 'stale'"
+
+# 11f. a heartbeat written with a leading zero must not crash the script: mksh
+# reads "09" as an invalid octal and aborts under `set -e`, which would leave
+# the watchdog with no answer at all. The value comes from a file anything can
+# write, so it is parsed as a decimal number.
+printf '== healthcheck (heartbeat with a leading zero)\n'
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\nupdated=%s\nheartbeat=09\n' \
+    "$pid" "$now" > "$MOD/run/state"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 1 ] || fail "healthcheck (leading zero): exit $rc, want 1
+$out"
+[ "$out" = stale ] || fail "healthcheck (leading zero): stdout '$out', want 'stale'"
+
+# 11b. no pidfile, or a pidfile naming a stranger: the daemon is dead.
+printf '== healthcheck (dead)\n'
+rm -f "$MOD/run/wg-user.pid"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 1 ] || fail "healthcheck (no pidfile): exit $rc, want 1
+$out"
+[ "$out" = dead ] || fail "healthcheck (no pidfile): stdout '$out', want 'dead'"
+# The decoy is alive but is not our daemon: a stranger's pid is not a daemon.
+printf '%s\n' "$decoy" > "$MOD/run/wg-user.pid"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 1 ] || fail "healthcheck (foreign pid): exit $rc, want 1
+$out"
+[ "$out" = dead ] || fail "healthcheck (foreign pid): stdout '$out', want 'dead'"
+
+# 11d. run/stopped wins over everything: the user asked for the daemon to be
+# down, so a missing pidfile is not "dead" and an old heartbeat is not
+# "stale" — the watchdog must not resurrect it.
+printf '== healthcheck (stopped)\n'
+: > "$MOD/run/stopped"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 0 ] || fail "healthcheck (stopped): exit $rc, want 0
+$out"
+[ "$out" = stopped ] || fail "healthcheck (stopped): stdout '$out', want 'stopped'"
+rm -f "$MOD/run/wg-user.pid"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 0 ] || fail "healthcheck (stopped, no pidfile): exit $rc, want 0
+$out"
+[ "$out" = stopped ] || fail "healthcheck (stopped, no pidfile): stdout '$out', want 'stopped'"
+
+# Hand the daemon its pidfile back and take the sentinel away again, so the
+# cases below start from a clean, stopped module.
+rm -f "$MOD/run/stopped"
+printf '%s\n' "$daemon_pid" > "$MOD/run/wg-user.pid"
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (after healthcheck): exit $rc, want 0
+$out"
+
+# ---------- start rotates an oversized log instead of discarding it ----------
+# `start` truncates log/wg-user.log with `>`, so a log that grew past 1 MiB
+# would lose its evidence there. rotate_log moves it aside first and keeps
+# exactly one backup: the second rotation overwrites .1 rather than growing a
+# chain of files on a 2 GiB partition.
+
+printf '== log rotation\n'
+# 12. start moves a >1 MiB log to wg-user.log.1 before truncating the log.
+big_log OLD-LOG-MARKER
+old_size=$(wc -c < "$MOD/log/wg-user.log" | tr -d ' ')
+[ "$old_size" -gt 1048576 ] || fail "test fixture: log is $old_size bytes, want > 1 MiB"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (rotation): exit $rc, want 0
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+[ -f "$MOD/log/wg-user.log.1" ] || fail "start did not rotate a $old_size-byte log"
+rotated=$(wc -c < "$MOD/log/wg-user.log.1" | tr -d ' ')
+[ "$rotated" -ge "$old_size" ] || fail "rotated log is $rotated bytes, want >= $old_size"
+grep -q 'OLD-LOG-MARKER' "$MOD/log/wg-user.log.1" \
+    || fail "the rotated log lost the old bytes"
+fresh=$(wc -c < "$MOD/log/wg-user.log" | tr -d ' ')
+[ "$fresh" -lt 1048576 ] || fail "fresh log is $fresh bytes after the rotation, want < 1 MiB"
+grep -q 'stub log line 0' "$MOD/log/wg-user.log" \
+    || fail "the fresh log does not hold the new daemon's output"
+
+printf '== log rotation keeps exactly one backup\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the second rotation): exit $rc, want 0
+$out"
+big_log SECOND-LOG-MARKER
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (second rotation): exit $rc, want 0
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+if [ -f "$MOD/log/wg-user.log.2" ]; then
+    fail "a second rotation created log/wg-user.log.2; only one backup is kept"
+fi
+grep -q 'SECOND-LOG-MARKER' "$MOD/log/wg-user.log.1" \
+    || fail "the second rotation did not overwrite log/wg-user.log.1"
+if grep -q 'OLD-LOG-MARKER' "$MOD/log/wg-user.log.1"; then
+    fail "log/wg-user.log.1 still holds the first rotation's bytes"
+fi
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (after the second rotation): exit $rc, want 0
 $out"
 
 # ---------- version ----------

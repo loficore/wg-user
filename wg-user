@@ -10,6 +10,7 @@
 #   restart                — stop + start
 #   reload                 — configtest; on success, stop+start
 #   status                 — running state + transport line from run/state
+#   healthcheck            — healthy|stopped|dead|stale (exit 0/0/1/1)
 #   log [N]                — tail N lines (default 50) of log/wg-user.log
 #   save-config <path>     — configtest it, copy to wireproxy.conf; the
 #                            reload watcher restarts the daemon within ~5s
@@ -24,6 +25,10 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 PIDFILE="$ROOT/run/wg-user.pid"
 STATEFILE="$ROOT/run/state"
+# The stop sentinel. While it exists the daemon is down because the user
+# asked it to be, which is not ill health. `healthcheck` only reads it; the
+# stop/start lifecycle owns it so the watchdog never resurrects a stop.
+STOPPEDFILE="$ROOT/run/stopped"
 LOG="$ROOT/log/wg-user.log"
 CONF="$ROOT/etc/wireproxy.conf"
 BIN="$ROOT/bin/wg-user"
@@ -42,6 +47,50 @@ STOP_POLLS=$((STOP_TIMEOUT * 2))
 state_value() {
     [ -f "$STATEFILE" ] || return 0
     sed -n "s/^$1=//p" "$STATEFILE" | head -n 1
+}
+
+# decimal <value> — echo <value> with its leading zeros stripped, or nothing
+# when it is not a plain decimal number. Every value that reaches `$(( ))`
+# goes through here first: mksh reads a leading zero as an octal prefix and
+# aborts the whole script on "08"/"09", and run/state is writable by anything.
+# The length cap keeps a corrupt value from overflowing the arithmetic.
+decimal() {
+    _dec=$1
+    case "$_dec" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    while [ "${_dec#0}" != "$_dec" ]; do
+        _dec=${_dec#0}
+    done
+    # "0" and "000" are the number zero, not the empty string.
+    if [ -z "$_dec" ]; then
+        _dec=0
+    fi
+    # Unix seconds are 10 digits for the next three centuries; a longer value
+    # would overflow and abort the arithmetic with no answer printed.
+    if [ "${#_dec}" -gt 11 ]; then
+        return 0
+    fi
+    printf '%s\n' "$_dec"
+}
+
+# heartbeat_age — echo the daemon's heartbeat age in seconds, or nothing when
+# the heartbeat is unknown. Unknown is the contract in internal/state: a
+# missing key, the 0 sentinel and a non-numeric value are not a number of
+# seconds, so no age can be derived from them.
+heartbeat_age() {
+    _hb=$(decimal "$(state_value heartbeat)")
+    if [ -z "$_hb" ] || [ "$_hb" = 0 ]; then
+        return 0
+    fi
+    _now=$(date +%s)
+    _age=$((_now - _hb))
+    # A heartbeat in the future means the clock moved backwards; a negative
+    # age would read as fresh and as nonsense.
+    if [ "$_age" -lt 0 ]; then
+        _age=0
+    fi
+    printf '%s\n' "$_age"
 }
 
 # wait_for_exit <pid> — 0 once the process is gone, 1 if it outlived the window.
@@ -86,6 +135,19 @@ running_pid() {
 
 # ---------- lifecycle ----------
 
+# rotate_log — move an oversized log aside before the next start truncates it.
+# `start` opens log/wg-user.log with `>`, so a log that grew past 1 MiB would
+# lose its evidence there. Exactly one backup is kept: the second rotation
+# overwrites wg-user.log.1 rather than growing a chain of files on a 2 GiB
+# /data partition.
+rotate_log() {
+    # `set -eu` forbids `[ … ] && [ … ] && mv …` here: a false condition
+    # returns 1 and would abort the caller.
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ]; then
+        mv -f "$LOG" "$LOG.1"
+    fi
+}
+
 cmd_start() {
     if pid=$(running_pid); then
         log_info "wg-user already running (pid $pid)"
@@ -101,6 +163,8 @@ cmd_start() {
     fi
 
     log_info "starting wg-user..."
+    # Before the truncation below: the old log is worth keeping.
+    rotate_log
     nohup "$BIN" run -c "$CONF" > "$LOG" 2>&1 &
     pid=$!
     # temp + rename, like internal/state: the WebUI polls status every 5s and
@@ -262,6 +326,65 @@ cmd_status() {
     return 0
 }
 
+# health_note <message> — explain a non-healthy answer to a human. A watchdog
+# polls `healthcheck` every few seconds and owns its stderr, so a note is only
+# printed when stderr is a terminal: a log must not gain a line per tick.
+health_note() {
+    if [ -t 2 ]; then
+        log_warn "$1"
+    fi
+}
+
+# cmd_healthcheck — answer, in one word on stdout, the one question a watchdog
+# asks every few seconds: is the daemon up and ticking? The word table is the
+# interface (docs/superpowers/specs/2026-12-02-runtime-observability-design.md
+# §4.4):
+#
+#   healthy  the pidfile's daemon is alive and its heartbeat is fresh   exit 0
+#   stopped  run/stopped exists: the user asked for the daemon down     exit 0
+#   dead     the pidfile's daemon is missing, gone, or a stranger       exit 1
+#   stale    the daemon is alive but its heartbeat is old or unknown    exit 1
+#
+# stdout carries the word and nothing else — the watchdog parses it — so no
+# branch may print a log line there.
+cmd_healthcheck() {
+    # `stopped` wins over everything: a daemon the user stopped on purpose is
+    # not ill, and the watchdog must not bring it back.
+    if [ -f "$STOPPEDFILE" ]; then
+        printf 'stopped\n'
+        return 0
+    fi
+
+    if ! running_pid >/dev/null; then
+        health_note "no running wg-user daemon (pidfile $PIDFILE)"
+        printf 'dead\n'
+        return 1
+    fi
+
+    _age=$(heartbeat_age)
+    if [ -z "$_age" ]; then
+        health_note "run/state has no usable heartbeat; cannot tell whether the daemon is ticking"
+        printf 'stale\n'
+        return 1
+    fi
+
+    # Same override as `status`, but normalised: a non-numeric value would
+    # make `test` fail and abort the script under `set -e`, leaving the
+    # watchdog with no answer at all.
+    _timeout=$(decimal "${WGU_HEARTBEAT_TIMEOUT:-45}")
+    if [ -z "$_timeout" ]; then
+        _timeout=45
+    fi
+    if [ "$_age" -gt "$_timeout" ]; then
+        health_note "daemon heartbeat is ${_age}s old; it may be frozen or wedged"
+        printf 'stale\n'
+        return 1
+    fi
+
+    printf 'healthy\n'
+    return 0
+}
+
 cmd_log() {
     [ "$#" -le 1 ] || { log_err "log: too many arguments (use 'log [N]')"; return 2; }
     n="${1:-50}"
@@ -326,6 +449,7 @@ case "${1:-}" in
     restart)      cmd_restart ;;
     reload)       cmd_reload ;;
     status)       cmd_status ;;
+    healthcheck)  cmd_healthcheck ;;
     log)          shift; cmd_log "$@" ;;
     save-config)  shift; cmd_save_config "$@" ;;
     version)      cmd_version ;;

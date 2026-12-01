@@ -17,7 +17,15 @@ cleanup() {
     # The stub daemon and the decoy both outlive the scripts that started them.
     # Kill them by the pids this script recorded, never via run/wg-user.pid:
     # that file deliberately holds a foreign pid in the stale-pidfile case.
-    for p in ${daemon_pid:-} ${decoy:-}; do
+    for p in ${daemon_pid:-} ${decoy:-} ${stranger:-} ${boot_holder:-} ${argv_holder:-} ${start_holder:-} ${_ticker:-}; do
+        kill -KILL "$p" 2>/dev/null || true
+        # Reap it: a killed background job is otherwise announced by the shell
+        # ("Killed ...") after the test has already printed PASS.
+        wait "$p" 2>/dev/null || true
+    done
+    # A case that fails before it recorded the pid still leaves a stub daemon
+    # running; sweep whatever was started out of this run's throwaway root.
+    for p in $(pgrep -f "$TMP/module/bin/wg-user" 2>/dev/null || true); do
         kill -KILL "$p" 2>/dev/null || true
     done
     rm -rf "$TMP"
@@ -69,6 +77,13 @@ cli_out_tmo() {
 big_log() {
     { printf '%s\n' "$1"; dd if=/dev/zero bs=1024 count=2048 2>/dev/null | tr '\0' 'x'; } \
         > "$MOD/log/wg-user.log"
+}
+
+# start_of <pid> — field 22 (starttime) of /proc/<pid>/stat, the generation a
+# lock records. awk only here: wg-user parses the same line in shell, and the
+# test must not share that parser or a bug in it would hide itself.
+start_of() {
+    awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null
 }
 
 # ---------- fake module root ----------
@@ -506,6 +521,401 @@ rc=0
 out=$(cli stop) || rc=$?
 [ "$rc" -eq 0 ] || fail "stop (after healthcheck): exit $rc, want 0
 $out"
+
+# ---------- g. two concurrent starts cannot make two daemons ----------
+
+# The watchdog heals in the background, so `wg-user start` now has a second
+# caller: a manual start can race the watchdog's. run/lock serialises the two,
+# so exactly one daemon is launched and the other sees it running. The lock is
+# also checked for staleness: a lock left behind by a killed command must not
+# wedge every later command.
+
+printf '== concurrent start is serialised by run/lock\n'
+runs_before=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_before=0
+# 999999999 is above Linux's pid_max, so it cannot name a live process: this is
+# a lock whose holder is gone.
+mkdir -p "$MOD/run/lock"
+printf '999999999\n' > "$MOD/run/lock/pid"
+( _rc=0; cli start > "$TMP/start-a.log" 2>&1 || _rc=$?; printf '%s\n' "$_rc" > "$TMP/start-a.rc" ) &
+_a=$!
+( _rc=0; cli start > "$TMP/start-b.log" 2>&1 || _rc=$?; printf '%s\n' "$_rc" > "$TMP/start-b.rc" ) &
+_b=$!
+wait "$_a" || true
+wait "$_b" || true
+[ "$(cat "$TMP/start-a.rc")" = 0 ] || fail "concurrent start A exited $(cat "$TMP/start-a.rc"), want 0:
+$(cat "$TMP/start-a.log")"
+[ "$(cat "$TMP/start-b.rc")" = 0 ] || fail "concurrent start B exited $(cat "$TMP/start-b.rc"), want 0:
+$(cat "$TMP/start-b.log")"
+runs_after=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_after=0
+[ "$((runs_after - runs_before))" -eq 1 ] \
+    || fail "two concurrent starts launched $((runs_after - runs_before)) daemons, want exactly 1:
+$(cat "$MOD/run/stub-calls")"
+cat "$TMP/start-a.log" "$TMP/start-b.log" | grep -F 'already running' >/dev/null \
+    || fail "neither concurrent start noticed the daemon the other had started:
+$(cat "$TMP/start-a.log")
+$(cat "$TMP/start-b.log")"
+[ ! -e "$MOD/run/lock" ] || fail "run/lock leaked after both starts finished"
+pid=$(cat "$MOD/run/wg-user.pid")
+daemon_pid=$pid
+kill -0 "$pid" 2>/dev/null || fail "concurrent start: pid $pid is not alive"
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (after the concurrent starts): exit $rc, want 0
+$out"
+
+# ---------- h. the stop sentinel ----------
+
+# `stop` writes run/stopped and `start` removes it. The sentinel is what keeps
+# the watchdog from resurrecting a daemon the user stopped on purpose.
+
+printf '== stop writes the sentinel, start removes it\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (sentinel): exit $rc, want 0
+$out"
+[ -f "$MOD/run/stopped" ] || fail "stop did not write run/stopped"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (sentinel): exit $rc, want 0
+$out"
+[ ! -e "$MOD/run/stopped" ] || fail "start did not remove run/stopped"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null || fail "start (sentinel): pid $daemon_pid is not alive"
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (sentinel, second): exit $rc, want 0
+$out"
+[ -f "$MOD/run/stopped" ] || fail "the second stop did not write run/stopped"
+[ ! -e "$MOD/run/wg-user.pid" ] || fail "stop (sentinel): run/wg-user.pid still present"
+
+# A *failed* start must not clear the sentinel: the user asked for the daemon
+# to be down, and a broken install is not a reason to let the watchdog (or a
+# later config edit) bring it back.
+printf '== h2. a failed start does not erase a deliberate stop\n'
+chmod -x "$MOD/bin/wg-user"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -ne 0 ] || fail "start without a binary exited $rc, want non-zero
+$out"
+[ -f "$MOD/run/stopped" ] || fail "a failed start erased run/stopped"
+chmod 0755 "$MOD/bin/wg-user"
+
+# ---------- i. a lock held by a live stranger is stale ----------
+# A lock in /data/adb outlives crashes and reboots. After a reboot the recorded
+# pid is normally reused by an unrelated process, so `kill -0` alone would call
+# that lock live forever: every start/stop would wait 5 s and fail, and the
+# module could not be started at all. R9: a lock is live only when the pid is
+# alive, the boot id matches and the pid's *starttime* is the one the lock
+# recorded — a recycled pid is a different generation.
+
+printf '== i. a lock held by a live unrelated process is stolen\n'
+sleep 60 >/dev/null 2>&1 &
+stranger=$!
+_hs=$(start_of "$stranger")
+[ -n "$_hs" ] || fail "test fixture: cannot read starttime of pid $stranger"
+mkdir -p "$MOD/run/lock"
+printf '%s\n' "$stranger" > "$MOD/run/lock/pid"
+cat /proc/sys/kernel/random/boot_id > "$MOD/run/lock/boot"
+printf '%s\n' "$((_hs + 1))" > "$MOD/run/lock/start"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (lock held by a live stranger): exit $rc, want 0
+$out"
+kill -0 "$stranger" 2>/dev/null \
+    || fail "start killed the stranger (pid $stranger is gone)"
+[ ! -e "$MOD/run/lock" ] || fail "the stolen lock was left behind"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null || fail "start (live stranger): pid $daemon_pid is not alive"
+
+# ---------- j. a lock from before the last boot is stale ----------
+# The holder is alive and its starttime is recorded correctly, so pid and
+# generation both say "live". Only the boot id can tell a pre-reboot lock
+# (whose pid was recycled) from a real one.
+
+printf '== j. a lock taken before the last boot is stolen\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the boot-id case): exit $rc, want 0
+$out"
+( sh -c 'while :; do sleep 1; done' wg-user >/dev/null 2>&1 & printf '%s\n' "$!" > "$TMP/boot-holder.pid" )
+boot_holder=$(cat "$TMP/boot-holder.pid")
+_bh=$(start_of "$boot_holder")
+[ -n "$_bh" ] || fail "test fixture: cannot read starttime of pid $boot_holder"
+mkdir -p "$MOD/run/lock"
+printf '%s\n' "$boot_holder" > "$MOD/run/lock/pid"
+printf '00000000-0000-0000-0000-000000000000\n' > "$MOD/run/lock/boot"
+printf '%s\n' "$_bh" > "$MOD/run/lock/start"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (lock from another boot): exit $rc, want 0
+$out"
+kill -0 "$boot_holder" 2>/dev/null \
+    || fail "start killed the holder (pid $boot_holder is gone)"
+[ ! -e "$MOD/run/lock" ] || fail "the stale boot-id lock was left behind"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -KILL "$boot_holder" 2>/dev/null || true
+wait "$boot_holder" 2>/dev/null || true
+
+# ---------- k. a pid-less lock is judged by its age ----------
+# The mkdir -> write-pid window (or a crash inside it) can leave a lock with no
+# pid at all; no pid rule can judge it, so its directory mtime decides. Both
+# halves are cheap here (the honoured half costs the waiter's 5 s budget), and
+# both matter: an age-less rule wedges forever, while an always-steal rule
+# breaks a live writer's lock.
+
+printf '== k. a pid-less lock older than the grace is stolen\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the pid-less case): exit $rc, want 0
+$out"
+rm -rf "$MOD/run/lock"
+mkdir -p "$MOD/run/lock"
+# touch -t is the test host's tool; the device only ever reads the mtime.
+touch -t 202001010000 "$MOD/run/lock"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (pid-less stale lock): exit $rc, want 0
+$out"
+[ ! -e "$MOD/run/lock" ] || fail "the pid-less stale lock was left behind"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null || fail "start (pid-less lock): pid $daemon_pid is not alive"
+
+# The other half: a *fresh* pid-less lock belongs to a writer that has not yet
+# written its pid, so it must be honoured. The waiter spends its 5 s budget and
+# errors; stealing it here would be how two starts run at once.
+printf '== k2. a fresh pid-less lock is honoured\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the fresh pid-less case): exit $rc, want 0
+$out"
+rm -rf "$MOD/run/lock"
+mkdir -p "$MOD/run/lock"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -ne 0 ] || fail "start (fresh pid-less lock) exited 0, want non-zero
+$out"
+[ -d "$MOD/run/lock" ] || fail "start stole a fresh pid-less lock from its writer"
+must_contain 'another wg-user command is running' "$out"
+rm -rf "$MOD/run/lock"
+
+# A waiter that was killed while it held the steal marker leaves that marker
+# behind, and a marker nobody owns would block every later takeover: the
+# module could never be started again. An old marker is reclaimed.
+printf '== k3. a leftover steal marker does not block a takeover\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the steal-marker case): exit $rc, want 0
+$out"
+rm -rf "$MOD/run/lock"
+mkdir -p "$MOD/run/lock/steal"
+touch -t 202001010000 "$MOD/run/lock" "$MOD/run/lock/steal"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (leftover steal marker): exit $rc, want 0
+$out"
+[ ! -e "$MOD/run/lock" ] || fail "the lock with a leftover steal marker was left behind"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null \
+    || fail "start (steal marker): pid $daemon_pid is not alive"
+
+# If `stat -c %Y` is unavailable there is no mtime to age a pid-less lock by.
+# Honouring it forever would wedge every later command (5 s + exit 1 each), so
+# the attempt falls back to counting polls: a lock that stays pid-less for the
+# whole budget is stolen. A PATH stub makes wg-user's own stat call fail; the
+# rest of PATH still finds sh/sleep/cat.
+printf '== k4. a pid-less lock is reclaimed when stat is unavailable\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the no-stat case): exit $rc, want 0
+$out"
+rm -rf "$MOD/run/lock"
+mkdir -p "$MOD/run/lock" "$TMP/nostat"
+cat > "$TMP/nostat/stat" <<'NOSTAT'
+#!/bin/sh
+exit 1
+NOSTAT
+chmod 0755 "$TMP/nostat/stat"
+rc=0
+out=$( cd "$MOD" && PATH="$TMP/nostat:$PATH" sh wg-user start 2>&1 ) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (pid-less lock, no stat): exit $rc, want 0
+$out"
+[ ! -e "$MOD/run/lock" ] || fail "a pid-less lock wedged every command when stat is unavailable"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null \
+    || fail "start (no stat): pid $daemon_pid is not alive"
+
+# ---------- l. restart holds the lock across the stop+start pair ----------
+# A user `stop` (or uninstall.sh's) that lands between a restart's stop and its
+# start writes run/stopped; without a lock across the pair the following start
+# clears it and brings the daemon back after a deliberate stop. The restart
+# keeps one lock level for the whole pair, so the concurrent stop waits and
+# then wins. WGU_TEST_RESTART_PAUSE is the test-only hook that makes the window
+# deterministic.
+
+printf '== l. restart holds the lock across the stop+start pair\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the restart pair): exit $rc, want 0
+$out"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (before the restart pair): exit $rc, want 0
+$out"
+( cd "$MOD" && WGU_TEST_RESTART_PAUSE=2 sh wg-user restart > "$TMP/restart.log" 2>&1; printf '%s\n' "$?" > "$TMP/restart.rc" ) &
+_restart=$!
+# The pause starts once cmd_stop has removed the pidfile.
+_i=0
+while [ "$_i" -lt 100 ] && [ -f "$MOD/run/wg-user.pid" ]; do
+    sleep 0.1
+    _i=$((_i + 1))
+done
+[ ! -f "$MOD/run/wg-user.pid" ] || fail "the restart did not stop the daemon:
+$(cat "$TMP/restart.log")"
+# The concurrent stop must block on the restart's lock, not slip into the gap.
+( cd "$MOD" && sh wg-user stop > "$TMP/stop-during.log" 2>&1; printf '%s\n' "$?" > "$TMP/stop-during.rc" ) &
+_stop=$!
+wait "$_restart" || true
+wait "$_stop" || true
+[ "$(cat "$TMP/restart.rc")" = 0 ] || fail "restart exited $(cat "$TMP/restart.rc"), want 0:
+$(cat "$TMP/restart.log")"
+[ "$(cat "$TMP/stop-during.rc")" = 0 ] || fail "the concurrent stop exited $(cat "$TMP/stop-during.rc"), want 0:
+$(cat "$TMP/stop-during.log")"
+[ -f "$MOD/run/stopped" ] \
+    || fail "the concurrent stop's sentinel was erased by the restart:
+$(cat "$TMP/restart.log")
+$(cat "$TMP/stop-during.log")"
+[ ! -e "$MOD/run/wg-user.pid" ] \
+    || fail "the daemon is still running after the concurrent stop:
+$(cat "$TMP/restart.log")
+$(cat "$TMP/stop-during.log")"
+
+# ---------- l2. the restart pause hook defaults to 0 ----------
+# WGU_TEST_RESTART_PAUSE is only for case l. Its default must stay 0: the pair
+# normally has nothing between stop and start, so the gap while the daemon is
+# down is milliseconds. A default of 2 (or the cap) would leave the service
+# down for seconds on every plain `restart`, and no other case would notice.
+
+printf '== l2. restart without WGU_TEST_RESTART_PAUSE does not pause\n'
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (before the default-pause case): exit $rc, want 0
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+# Time the plain restart with a 0.1 s ticker instead of looking for a gap in
+# the pidfile: the stop+start window is milliseconds, so polling misses it. One
+# tick per 0.1 s keeps working with a 1 s-resolution `date`.
+: > "$TMP/ticks"
+( while :; do printf 'x' >> "$TMP/ticks"; sleep 0.1; done ) &
+_ticker=$!
+rc=0
+out=$(cli restart) || rc=$?
+kill -TERM "$_ticker" 2>/dev/null || true
+wait "$_ticker" 2>/dev/null || true
+ticks=$(wc -c < "$TMP/ticks" | tr -d ' ')
+[ "$rc" -eq 0 ] || fail "plain restart: exit $rc, want 0
+$out"
+[ -f "$MOD/run/wg-user.pid" ] || fail "the plain restart did not start the daemon again:
+$out"
+# A plain restart is stop (~0.5 s) + the 1 s start check: ~1.6 s = 16 ticks
+# here. The 2 s test hook would add ~20 ticks (measured 35) and the 10 s cap
+# would add ~100; the 26-tick bound sits between, with room for a slow host.
+[ "$ticks" -lt 26 ] \
+    || fail "a plain restart took ${ticks}00ms; WGU_TEST_RESTART_PAUSE must default to 0, not be used when unset
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+
+# ---------- m. a live process carrying "wg-user" in its argv ----------
+# R8 matched the whole cmdline, so a recycled pid belonging to
+# `sh -c '… wg-user'` (also the daemon's own `bin/wg-user run`, or
+# `wg-user-reload`) satisfied the owner check and the lock read as live for
+# that process's lifetime: every start waited 5 s and failed. R9 compares the
+# pid generation; the recorded starttime is not this process's.
+#
+# The second command (`:`) matters: a single-command `sh -c 'sleep 30' wg-user`
+# is exec-optimised by bash/dash, which drops the extra argv, so the name would
+# not be in the cmdline at all. With two commands the shell stays and its argv
+# really carries wg-user.
+
+printf '== m. a live process carrying wg-user in its argv is not the lock holder\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the argv case): exit $rc, want 0
+$out"
+( sh -c 'sleep 30; :' wg-user >/dev/null 2>&1 & printf '%s\n' "$!" > "$TMP/argv-holder.pid" )
+argv_holder=$(cat "$TMP/argv-holder.pid")
+tr '\0' '\n' < "/proc/$argv_holder/cmdline" 2>/dev/null | grep -F -x 'wg-user' >/dev/null \
+    || fail "test fixture: pid $argv_holder's argv does not carry wg-user"
+_ah=$(start_of "$argv_holder")
+[ -n "$_ah" ] || fail "test fixture: cannot read starttime of pid $argv_holder"
+mkdir -p "$MOD/run/lock"
+printf '%s\n' "$argv_holder" > "$MOD/run/lock/pid"
+cat /proc/sys/kernel/random/boot_id > "$MOD/run/lock/boot"
+printf '%s\n' "$((_ah + 1))" > "$MOD/run/lock/start"
+# The removed R8 file, kept here so the old cmdline rule still reads this lock
+# as live: this case is exactly what that rule got wrong.
+printf 'wg-user\n' > "$MOD/run/lock/owner"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (lock held by a live argv-carrying stranger): exit $rc, want 0
+$out"
+kill -0 "$argv_holder" 2>/dev/null \
+    || fail "start killed the argv-carrying process (pid $argv_holder is gone)"
+[ ! -e "$MOD/run/lock" ] || fail "the recycled-pid lock was left behind"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null \
+    || fail "start (argv-carrying stranger): pid $daemon_pid is not alive"
+kill -KILL "$argv_holder" 2>/dev/null || true
+wait "$argv_holder" 2>/dev/null || true
+
+# ---------- n. a wrong starttime is stale; n2. a matching one is honoured ----------
+# R9's second half: pid and boot can both be right while the process is a
+# different generation. The starttime is the only thing that can tell them
+# apart, so both directions are asserted: a mismatch is stolen, a match waits.
+
+printf '== n. a lock with the wrong starttime is stolen\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the starttime cases): exit $rc, want 0
+$out"
+sleep 60 >/dev/null 2>&1 &
+start_holder=$!
+_hs=$(start_of "$start_holder")
+[ -n "$_hs" ] || fail "test fixture: cannot read starttime of pid $start_holder"
+mkdir -p "$MOD/run/lock"
+printf '%s\n' "$start_holder" > "$MOD/run/lock/pid"
+cat /proc/sys/kernel/random/boot_id > "$MOD/run/lock/boot"
+printf '%s\n' "$((_hs + 1))" > "$MOD/run/lock/start"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (lock with a wrong starttime): exit $rc, want 0
+$out"
+kill -0 "$start_holder" 2>/dev/null \
+    || fail "start killed the holder (pid $start_holder is gone)"
+[ ! -e "$MOD/run/lock" ] || fail "the wrong-starttime lock was left behind"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null \
+    || fail "start (wrong starttime): pid $daemon_pid is not alive"
+
+printf '== n2. a lock with the matching starttime is honoured\n'
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (before the honoured-starttime case): exit $rc, want 0
+$out"
+mkdir -p "$MOD/run/lock"
+printf '%s\n' "$start_holder" > "$MOD/run/lock/pid"
+cat /proc/sys/kernel/random/boot_id > "$MOD/run/lock/boot"
+printf '%s\n' "$_hs" > "$MOD/run/lock/start"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -ne 0 ] \
+    || fail "start (lock generation still live) exited 0, want non-zero (it must wait for the holder)
+$out"
+[ -d "$MOD/run/lock" ] \
+    || fail "start stole a lock that still names the live holder's generation"
+must_contain 'another wg-user command is running' "$out"
+kill -KILL "$start_holder" 2>/dev/null || true
+wait "$start_holder" 2>/dev/null || true
+rm -rf "$MOD/run/lock"
 
 # ---------- start rotates an oversized log instead of discarding it ----------
 # `start` truncates log/wg-user.log with `>`, so a log that grew past 1 MiB

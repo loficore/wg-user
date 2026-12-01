@@ -172,7 +172,7 @@ verify:
 	done; \
 	if [ $$fail -gt 0 ]; then echo "$$fail file(s) failed syntax"; exit 1; fi
 	@echo "==> shell tests..."
-	@for t in test/shell/cli_test.sh test/shell/install_test.sh; do \
+	@for t in test/shell/cli_test.sh test/shell/install_test.sh test/shell/watchdog_test.sh; do \
 	    if [ -f "$$t" ]; then echo "  running $$t"; sh "$$t" || exit 1; fi; \
 	done
 

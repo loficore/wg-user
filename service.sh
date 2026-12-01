@@ -33,51 +33,14 @@ fi
 # how a boot-time typo gets fixed without a reboot.
 "$ROOT/wg-user" start || log_warn "wg-user failed to start; waiting for a config change"
 
-# Start the reload watcher in the background. etc/wireproxy.conf is the only
-# config the module has now; a transport change is an edit to that file.
+# Start the reload + self-healing watcher in the background. etc/wireproxy.conf
+# is the only config the module has now; a transport change is an edit to that
+# file, and a daemon that dies or wedges is restarted. The script is shipped in
+# common/ (so `make verify` syntax-checks it and the tests can drive it) and
+# copied here under its historical name: uninstall.sh's watcher_is_ours and the
+# docs match on $ROOT/wg-user-reload.
 WATCHER="$ROOT/wg-user-reload"
-cat > "$WATCHER" <<'WATCHER_EOF'
-#!/system/bin/sh
-set -eu
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-. "$ROOT/common/util.sh"
-
-CONF="$ROOT/etc/wireproxy.conf"
-LOG="$ROOT/log/wg-user.log"
-INTERVAL="${WGU_RELOAD_INTERVAL:-5}"
-
-# sig <file> — a content signature, not a timestamp. The watcher is the only
-# restart path, and `stat -c %Y` has one-second granularity: two saves inside
-# the same second leave the mtime unchanged, so the second write would never be
-# applied while the UI promises "within ~5 s". cksum is POSIX (toybox and
-# busybox ship it) and prints "<CRC> <bytes>"; including the length makes a
-# collision need both a CRC and a length collision.
-sig() {
-    cksum < "$1" 2>/dev/null | awk '{print $1 "-" $2}'
-}
-
-conf_sig=""
-if [ -f "$CONF" ]; then conf_sig=$(sig "$CONF" || true); fi
-
-log_info "reload-watcher started (interval ${INTERVAL}s); watching $CONF (cksum)"
-
-while :; do
-    sleep "$INTERVAL" 2>/dev/null || sleep 5
-
-    cur=""
-    if [ -f "$CONF" ]; then cur=$(sig "$CONF" || true); fi
-
-    [ "$cur" != "$conf_sig" ] || continue
-    [ -n "$cur" ] || continue
-
-    log_info "config change detected; reloading"
-    conf_sig=$cur
-    sleep 1  # debounce
-
-    # `wg-user reload` configtests wireproxy.conf, then restarts the daemon.
-    "$ROOT/wg-user" reload || log_warn "reload failed; see $LOG"
-done
-WATCHER_EOF
+cp -f "$ROOT/common/watchdog.sh" "$WATCHER"
 chmod 0755 "$WATCHER"
 
 nohup "$WATCHER" > "$ROOT/log/watcher.log" 2>&1 &

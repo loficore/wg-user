@@ -106,19 +106,59 @@ heartbeat: <N>s ago         ← 仅当 heartbeat 键存在（旧 daemon 不打�
      自带 configtest 与重启）。
   2. 否则 `health=$(wg-user healthcheck)`：`healthy|stopped` 清零失败计数；
      `dead → wg-user start`；`stale → wg-user restart`。
+- 宽限（R8）：同一个不健康词要持续 **10 s 墙钟时间**（不是 tick 计数，测试用的
+  `WGU_UNHEALTHY_GRACE` 可覆盖，取值上限 600 s —— 一个异常值不能把自愈停摆数小时）
+  之后才动手。词变化、`healthy`、`stopped` 或不可用
+  回答都立即清零计时，因此 `dead`/`stale` 来回抖动永远不会触发动作；动作执行后计时
+  也重新开始，同一个词不会每个 tick 都重启一次。
+- watcher 把动作放到后台执行并 `wait`：收到 TERM/INT/HUP 时先杀掉在途子命令再立即
+  退出（`uninstall.sh` 在 `wg-user stop` 之前有界等待 `run/watcher.pid` 消失；等满
+  5 s 仍不退出的 watcher 会被 `kill -9`，再短暂等待其被回收，然后才停服务），
+  否则 uninstall 停掉服务后 watcher 可能又把它拉起来。
+- 时钟工具失败（`date` 返回非零或非数字）只跳过当前判断，不能让 `set -e` 把 watcher
+  整个杀死；计时归零意味着这一 tick 不动手。
 - 退避：连续失败 5 → 10 → 20 → 40 → 60 s（`WGU_BACKOFF_MAX` 可覆盖），成功即复位。
 - 日志只在**状态词变化**或动作发生时写，避免每 5 s 刷一行。
 
 ### 4.6 停止哨兵与启动互斥
 
-- `run/stopped`：`wg-user stop` 成功写入；`wg-user start` 开头删除（用户要求启动）。
-  它让 watchdog 不会复活用户主动停掉的服务，也让"配置文件在停止期间被改"不触发启动。
-  它是运行期状态，重启后由 `service.sh` 的 `start` 清除（开机自启策略不变）。
-- watchdog 让 `start` 可能并发（watchdog 与用户 manual restart），因此在 `cmd_start`
-  与 `cmd_stop` 内加 `run/lock`：`mkdir` 原子创建 + 写入持有者 pid，拿不到就轮询
-  5 s（50 × 0.1 s）；持有者 pid 已死则视为陈旧锁删除后重试；超时返回 1 并记录
-  "another wg-user command is running"。`restart`/`reload` 复用 start/stop，
-  不嵌套加锁。
+- `run/stopped`：`wg-user stop` 成功写入；`wg-user start` 在**二进制与配置检查都
+  通过之后**才删除（用户要求启动）。检查失败时哨兵保留：一次坏安装不能把用户主动
+  停掉的服务"复活"。它让 watchdog 不会复活用户主动停掉的服务，也让"配置文件在停止
+  期间被改"不触发启动。它是运行期状态，重启后由 `service.sh` 的 `start` 清除（开机
+  自启策略不变）。
+- watchdog 让 `start` 可能并发（watchdog 与用户 manual restart），因此在 `run/lock`
+  上互斥：`mkdir` 原子创建并写入持有者身份，拿不到就轮询 5 s（50 × 0.1 s）；超时
+  返回 1 并记录 "another wg-user command is running"。
+- **活锁判定（R9，取代 R8 的"cmdline 含 owner"）**：锁的身份是**进程代次**，不是命令行。
+  以下三项同时成立才算活锁 ——
+  1. `run/lock/pid` 里的 pid 仍然存活；
+  2. `run/lock/boot` 记录的 boot id 与 `/proc/sys/kernel/random/boot_id` 相同
+     （**仅当两边都读得到时**才比较；读不到就不拿它当陈旧依据）；
+  3. `run/lock/start` 记录的 `starttime` 等于 `/proc/<pid>/stat` 的第 22 字段
+     （starttime），即锁还是当初那个**进程代次**持有的。
+  写入顺序是 `boot` → `start` → `pid`，**pid 最后写**（提交点）：有 pid 就说明身份
+  写全了，缺 `boot`/`start` 的锁是坏锁，判为陈旧。**不再**写 `owner`、**不再**读
+  `/proc/<pid>/cmdline`：R8 的规则把"命令行里恰好带着 `wg-user`"的活进程（守护进程
+  `bin/wg-user run`、`wg-user-reload`、`sh -c '… wg-user …'`）误判成持有者，pid 被
+  复用后模块就会一直被挡住；starttime 是精确的，不会混淆。
+  其余情况（死 pid、旧 boot、坏锁、pid 被复用后的新代次）一律视为陈旧锁并接管。
+  **fail-safe**：pid 还活着但 `/proc/<pid>/stat` 读不到或解析不出来时，无法证伪，
+  按**活锁**处理，绝不抢占一个无法判定的锁；`start` 里记录的 `unknown`（写入时就读不到）
+  同理。
+- **无 pid 的锁**（`mkdir` 与写 pid 之间的窗口，或窗口内崩溃）没有 pid 可判，用
+  `run/lock` 目录的 mtime：超过 10 s 即陈旧并接管；10 s 以内视为"正在写"，不抢。
+  同理，接管用的 `run/lock/steal` 标记若比 10 s 更旧（抢占进程在删除锁之前被杀），
+  也会被回收，否则它会永久挡掉所有后来的接管。
+  若 `stat -c %Y` 不可用（读不出 mtime），退化为**轮询计数**：整个 5 s 预算内始终没有
+  pid 的锁直接接管 —— 否则没有 `stat` 的设备上每个命令都会被永久挡住。代价：这种环境
+  里一个"写了一半的活锁"也会在 5 s 后被抢走（写入窗口只有几毫秒）。
+- `restart`/`reload` **整对 stop+start 期间一直持锁**（R8，取代旧的"复用 start/stop，
+  不嵌套加锁"）：`cmd_start`/`cmd_stop` 仍可单独调用；嵌套获取只增加重入计数，只有
+  计数回到 0 才真正删除锁目录。否则一次落在 stop 与 start 之间的 `stop`（例如
+  `uninstall.sh` 的）写入的 `run/stopped` 会被随后的 `start` 抹掉，等于把用户刚停掉
+  的服务又拉起来。
+- 锁在 EXIT/INT/TERM/HUP 四个 trap 上释放，信号退出也不会漏下锁目录。
 
 ### 4.7 日志策略
 

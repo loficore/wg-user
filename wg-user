@@ -225,6 +225,40 @@ cmd_status() {
     else
         log_info "transport: $detail ($tstate)"
     fi
+
+    # Why the transport is down, and whether the daemon is still ticking.
+    # transport_error is empty while healthy (and when transport is closed),
+    # so an empty value is no news — print nothing.
+    err=$(state_value transport_error)
+    if [ -n "$err" ]; then
+        log_info "last error: $err"
+    fi
+
+    # heartbeat=0, a missing key (0.3.2's state file) and a non-numeric value
+    # all mean "unknown": the age is not a number of seconds. Stay silent
+    # rather than warn — an old daemon is not a wedged one. The case pattern
+    # also keeps the arithmetic below from ever seeing a non-number.
+    hb=$(state_value heartbeat)
+    case "$hb" in
+        ''|*[!0-9]*) : ;;
+        *)
+            if [ "$hb" -eq 0 ]; then
+                :
+            else
+                _now=$(date +%s)
+                _age=$((_now - hb))
+                # A heartbeat in the future means the clock moved backwards;
+                # a negative age would read as healthy and as nonsense.
+                if [ "$_age" -lt 0 ]; then
+                    _age=0
+                fi
+                log_info "heartbeat: ${_age}s ago"
+                if [ "$_age" -gt "${WGU_HEARTBEAT_TIMEOUT:-45}" ]; then
+                    log_warn "daemon heartbeat is ${_age}s old; it may be frozen or wedged"
+                fi
+            fi
+            ;;
+    esac
     return 0
 }
 

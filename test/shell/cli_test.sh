@@ -155,6 +155,70 @@ out=$(cli status) || rc=$?
 $out"
 must_contain "wg-user: running (pid $pid)" "$out"
 must_contain 'transport: wss://example.com:443 (connected)' "$out"
+# A state file without transport_error or heartbeat (0.3.2 wrote only the five
+# older keys) must not grow either new line: an old daemon is not a sick one.
+must_not_contain 'last error:' "$out"
+must_not_contain 'heartbeat:' "$out"
+
+# ---------- status says why: last transport error + heartbeat age ----------
+# The state file's transport_error answers "why is it not connected" and its
+# heartbeat answers "is the daemon still alive", so status can report both
+# without parsing the log.
+
+# 10a. a fresh heartbeat and a recorded error: both lines, no warning.
+printf '== status (fresh heartbeat, last error)\n'
+now=$(date +%s)
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=reconnecting\ntransport_detail=wss://example.com:443\ntransport_error=wstunnel: dial: i/o timeout\nupdated=%s\nheartbeat=%s\n' \
+    "$pid" "$now" "$now" > "$MOD/run/state"
+rc=0
+out=$(cli status) || rc=$?
+[ "$rc" -eq 0 ] || fail "status (fresh heartbeat): exit $rc, want 0
+$out"
+must_contain 'transport: wss://example.com:443 (reconnecting)' "$out"
+must_contain 'last error: wstunnel: dial: i/o timeout' "$out"
+must_contain 'heartbeat: ' "$out"
+must_not_contain 'WARN' "$out"
+
+# 10b. a heartbeat 600s old is wedged, not slow: the offset keeps the test
+# from racing its own runtime (a 46s offset would flip at the boundary).
+printf '== status (stale heartbeat)\n'
+now=$(date +%s)
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\ntransport_detail=wss://example.com:443\ntransport_error=\nupdated=%s\nheartbeat=%s\n' \
+    "$pid" "$now" "$((now - 600))" > "$MOD/run/state"
+rc=0
+out=$(cli status) || rc=$?
+[ "$rc" -eq 0 ] || fail "status (stale heartbeat): exit $rc, want 0
+$out"
+must_contain 'heartbeat is 6' "$out"
+must_contain 'daemon heartbeat is ' "$out"
+must_contain 'WARN' "$out"
+# An empty transport_error is healthy, not an error: no line for it.
+must_not_contain 'last error:' "$out"
+
+# 10c. an old state file has no heartbeat key: silence, not a scary warning.
+printf '== status (old state file, no heartbeat key)\n'
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\ntransport_detail=wss://example.com:443\nupdated=1763000000\n' \
+    "$pid" > "$MOD/run/state"
+rc=0
+out=$(cli status) || rc=$?
+[ "$rc" -eq 0 ] || fail "status (no heartbeat key): exit $rc, want 0
+$out"
+must_contain 'transport: wss://example.com:443 (connected)' "$out"
+must_not_contain 'heartbeat:' "$out"
+must_not_contain 'heartbeat is' "$out"
+
+# 10d. a heartbeat in the future means the clock moved backwards: clamp the age
+# to 0 instead of printing a negative number of seconds.
+printf '== status (heartbeat in the future)\n'
+now=$(date +%s)
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\ntransport_detail=wss://example.com:443\ntransport_error=\nupdated=%s\nheartbeat=%s\n' \
+    "$pid" "$now" "$((now + 600))" > "$MOD/run/state"
+rc=0
+out=$(cli status) || rc=$?
+[ "$rc" -eq 0 ] || fail "status (future heartbeat): exit $rc, want 0
+$out"
+must_contain 'heartbeat: 0s ago' "$out"
+must_not_contain 'heartbeat: -' "$out"
 
 # ---------- log ----------
 

@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -140,6 +142,13 @@ type Client struct {
 
 	stateMu sync.RWMutex
 	state   string
+
+	// lastErrMu guards lastErr, the sanitised text LastError reports. It is
+	// separate from mu so the daemon's state poller can read it without
+	// contending with connection teardown, and so no formatting happens under
+	// mu.
+	lastErrMu sync.Mutex
+	lastErr   string
 }
 
 // New returns an idle Client. It does not dial; the supervisor calls dialOnce
@@ -221,14 +230,22 @@ func (c *Client) Run(ctx context.Context) error {
 				return stop()
 			case isPermanentDialError(err):
 				// Certificate problems are configuration errors: retrying can
-				// never succeed. Tear the client down like any other exit —
-				// Send/Recv/State must not keep behaving as if a supervisor
-				// were still reconnecting — then hand the error to the caller.
+				// never succeed. The failure is still recorded, because the
+				// caller exits right after and the error is the only
+				// explanation for a tunnel that never came up. Tear the client
+				// down like any other exit — Send/Recv/State must not keep
+				// behaving as if a supervisor were still reconnecting — then
+				// hand the error to the caller.
+				c.setLastError(err)
 				_ = stop()
 				return err
 			}
-			// Transient failure: back off and retry.
+			// Transient failure: record it, then back off and retry.
+			c.setLastError(err)
 		} else {
+			// The connection is up: there is no outstanding failure.
+			c.setLastError(nil)
+
 			// A successful connection resets the backoff so the next drop
 			// retries promptly.
 			backoff = c.backoffFloor()
@@ -465,6 +482,63 @@ func (c *Client) setOpenState(state string) {
 		c.state = state
 	}
 	c.stateMu.Unlock()
+}
+
+// maxErrorMessage caps LastError: the state file is one line per key and the UI
+// shows a single sentence, so a longer error is truncated rather than shown
+// whole.
+const maxErrorMessage = 200
+
+var (
+	// errorLineBreaks collapses a run of control characters into one space: the
+	// reported text must stay on one line.
+	errorLineBreaks = regexp.MustCompile(`[\r\n\t]+`)
+	// errorUserinfo strips credentials from any URL the error quotes, so a
+	// wss://user:pass@host endpoint never reaches the state file, the WebUI or
+	// the logs.
+	errorUserinfo = regexp.MustCompile(`(wss?://)[^/@\s]+@`)
+)
+
+// LastError returns the most recent dial or handshake failure, sanitised to a
+// single line of at most 200 bytes, or "" when the current attempt has not
+// failed. It is safe to call at any time, including while Run is reconnecting.
+func (c *Client) LastError() string {
+	c.lastErrMu.Lock()
+	defer c.lastErrMu.Unlock()
+	return c.lastErr
+}
+
+// setLastError records err as the most recent failure, or clears it when err is
+// nil. The text is formatted and sanitised before the lock, so a long error
+// cannot stall a concurrent LastError.
+func (c *Client) setLastError(err error) {
+	msg := ""
+	if err != nil {
+		msg = sanitizeError(err.Error())
+	}
+
+	c.lastErrMu.Lock()
+	c.lastErr = msg
+	c.lastErrMu.Unlock()
+}
+
+// sanitizeError makes an error's text safe for the one-line state file: runs of
+// line breaks and tabs become one space, URL userinfo is dropped, and a message
+// longer than maxErrorMessage is cut on a UTF-8 boundary with a trailing "…".
+func sanitizeError(msg string) string {
+	msg = errorLineBreaks.ReplaceAllString(msg, " ")
+	msg = errorUserinfo.ReplaceAllString(msg, "$1")
+	if len(msg) <= maxErrorMessage {
+		return msg
+	}
+
+	// Leave room for the ellipsis so the whole result stays within the cap, and
+	// back up off a continuation byte so no rune is split.
+	cut := maxErrorMessage - len("…")
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut] + "…"
 }
 
 // dialOnce performs a single WebSocket handshake, publishes the connection and
@@ -725,6 +799,10 @@ func (c *Client) failConn(conn *websocket.Conn, gen uint64, cause error) bool {
 	// Close outside mu: a concurrent Send may be blocked in WriteMessage, and
 	// this close is what releases it.
 	_ = conn.Close()
+
+	// The failure won the detach, so it is the connection's terminal cause:
+	// record it for LastError, outside mu because sanitising formats the text.
+	c.setLastError(fmt.Errorf("connection lost: %w", cause))
 
 	// The failure won the detach, so this channel is still open: a redial
 	// that retired the generation would have cleared c.conn first, in which

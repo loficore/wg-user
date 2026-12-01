@@ -10,8 +10,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -675,5 +677,202 @@ func TestDialOnce_CloseDuringPublishDoesNotLeak(t *testing.T) {
 	c.mu.Unlock()
 	if conn != nil {
 		t.Error("dialOnce published a connection after Close")
+	}
+}
+
+func TestLastError_EmptyBeforeAnyDial(t *testing.T) {
+	c := New(Config{URL: "ws://127.0.0.1:1", Target: "10.0.0.2:51820"})
+	t.Cleanup(func() { c.Close() })
+
+	if got := c.LastError(); got != "" {
+		t.Errorf("LastError before any dial = %q, want %q", got, "")
+	}
+}
+
+func TestLastError_SetOnDialFailure(t *testing.T) {
+	// Reserve a port, then close it: the client's dial gets a real connection
+	// refused, not a canned error.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	c := New(Config{
+		URL:        "ws://" + addr,
+		Target:     "10.0.0.2:51820",
+		BackoffMin: 10 * time.Millisecond,
+		BackoffMax: 20 * time.Millisecond,
+	})
+	t.Cleanup(func() { c.Close() })
+	startRun(t, c)
+
+	waitFor(t, "the dial failure to be recorded", func() bool {
+		return c.LastError() != ""
+	})
+	if got := c.LastError(); !strings.HasPrefix(got, "wstunnel:") {
+		t.Errorf("LastError = %q, want a wstunnel: dial error", got)
+	}
+}
+
+func TestLastError_ClearedAfterConnect(t *testing.T) {
+	var upgrades atomic.Int32
+	fs := newFakeServer(t, func(conn *websocket.Conn) {
+		if upgrades.Add(1) == 1 {
+			// The first connection fails, but only after the client's
+			// successful dial has cleared the previous error: the failure is
+			// then unambiguously the recorded one.
+			time.Sleep(100 * time.Millisecond)
+			_ = conn.Close()
+			return
+		}
+		// Later connections stay up, so the successful dial clears the error.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	c := New(Config{
+		URL:    fs.url(false),
+		Target: "10.0.0.2:51820",
+		// A wide window between the failure and the redial, so the test can
+		// observe the recorded error before the retry clears it.
+		BackoffMin: 300 * time.Millisecond,
+		BackoffMax: 400 * time.Millisecond,
+	})
+	t.Cleanup(func() { c.Close() })
+	startRun(t, c)
+
+	waitFor(t, "the connection loss to be recorded", func() bool {
+		return c.LastError() != ""
+	})
+	if got := c.LastError(); !strings.Contains(got, "connection lost:") {
+		t.Errorf("LastError after a read failure = %q, want it to name the connection loss", got)
+	}
+
+	waitFor(t, "the client to reconnect", func() bool {
+		return fs.connections() >= 2 && c.State() == "connected"
+	})
+	// The state is published inside dialOnce, just before the supervisor
+	// clears the error, so the clearing is awaited separately.
+	waitFor(t, "the recorded error to be cleared", func() bool {
+		return c.LastError() == ""
+	})
+}
+
+func TestLastError_SanitizesUserinfo(t *testing.T) {
+	const in = "wstunnel: dial wss://u:p@h:1/x: boom"
+	got := sanitizeError(in)
+
+	if strings.Contains(got, "u:p@") {
+		t.Errorf("sanitizeError(%q) = %q, still carries the URL userinfo", in, got)
+	}
+	const want = "wstunnel: dial wss://h:1/x: boom"
+	if got != want {
+		t.Errorf("sanitizeError(%q) = %q, want %q", in, got, want)
+	}
+}
+
+func TestLastError_TruncatesToOneLine200Bytes(t *testing.T) {
+	const (
+		capBytes = 200
+		// cutAt is where a long message is cut, leaving room for the "…".
+		// The multi-byte fixtures below are built so byte cutAt is a continuation
+		// byte; a naive msg[:cutAt]+"…" would then split a rune, so the
+		// back-off to a rune boundary is what makes them valid UTF-8.
+		cutAt = capBytes - len("…")
+	)
+
+	// 46 and 48 ASCII bytes: with 2- and 3-byte runes behind them, byte 197
+	// lands on the 2nd byte of a 2-byte rune, the 2nd byte of a 3-byte rune,
+	// and the 3rd byte of a 3-byte rune respectively.
+	const prefix46 = "wstunnel: dial ws://example.com:1234/events: x"
+	const prefix48 = prefix46 + "yz"
+
+	tests := []struct {
+		name string
+		// input is the message handed to sanitizeError.
+		input string
+		// straddlesCut asserts the fixture really puts a continuation byte at
+		// cutAt, so the UTF-8 assertion below cannot pass by accident.
+		straddlesCut bool
+		// wantTruncated is false when the input already fits the cap.
+		wantTruncated bool
+		// wantLen, when non-zero, pins the exact length of the result.
+		wantLen int
+	}{
+		{
+			name:         "two-byte runes straddle the cut",
+			input:        prefix46 + strings.Repeat("é", 300),
+			straddlesCut: true, wantTruncated: true,
+		},
+		{
+			name:         "three-byte runes straddle the second byte",
+			input:        prefix46 + strings.Repeat("界", 200),
+			straddlesCut: true, wantTruncated: true,
+		},
+		{
+			name:         "three-byte runes straddle the third byte",
+			input:        prefix48 + strings.Repeat("界", 200),
+			straddlesCut: true, wantTruncated: true,
+		},
+		{
+			name:  "line breaks collapse and the text is truncated",
+			input: prefix46 + strings.Repeat("é", 300) + "\n\tboom",
+			// Collapsing runs first: "\n\t" becomes one space, so this is one
+			// line and still too long.
+			straddlesCut: true, wantTruncated: true,
+		},
+		{
+			name:  "exactly 200 bytes is unchanged",
+			input: strings.Repeat("a", capBytes),
+		},
+		{
+			name:          "201 bytes is truncated to 200",
+			input:         strings.Repeat("a", capBytes+1),
+			wantTruncated: true,
+			wantLen:       capBytes,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.straddlesCut && utf8.RuneStart(tt.input[cutAt]) {
+				t.Fatalf("fixture byte %d is a rune start, so the case does not straddle the cut", cutAt)
+			}
+
+			got := sanitizeError(tt.input)
+
+			if n := len(got); n > capBytes {
+				t.Errorf("sanitizeError returned %d bytes, want at most %d", n, capBytes)
+			}
+			if tt.wantLen != 0 && len(got) != tt.wantLen {
+				t.Errorf("sanitizeError(%d-byte input) = %d bytes, want %d", len(tt.input), len(got), tt.wantLen)
+			}
+			if strings.ContainsAny(got, "\r\n\t") {
+				t.Errorf("sanitizeError left a line break or tab in %q", got)
+			}
+			if !utf8.ValidString(got) {
+				t.Errorf("sanitizeError cut the input mid-rune: %q", got)
+			}
+			if !strings.HasPrefix(tt.input, strings.TrimSuffix(got, "…")) {
+				t.Errorf("sanitizeError(%d-byte input) = %q, want a prefix of the input", len(tt.input), got)
+			}
+
+			if !tt.wantTruncated {
+				if got != tt.input {
+					t.Errorf("sanitizeError(%d-byte input) = %q, want it unchanged", len(tt.input), got)
+				}
+				return
+			}
+			if !strings.HasSuffix(got, "…") {
+				t.Errorf("sanitizeError(%d-byte input) = %q, want a trailing ellipsis", len(tt.input), got)
+			}
+		})
 	}
 }

@@ -18,7 +18,9 @@ func sampleState() State {
 		Transport:       "wstunnel",
 		TransportState:  "connected",
 		TransportDetail: "wss://example.com:443",
+		TransportError:  "wstunnel: dial: i/o timeout",
 		Updated:         time.Unix(1763000000, 0),
+		Heartbeat:       time.Unix(1763000040, 0),
 	}
 }
 
@@ -84,6 +86,41 @@ func TestWriteRead_RoundTrips(t *testing.T) {
 	}
 }
 
+func TestWriteRead_TransportErrorAndHeartbeat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	want := State{
+		PID:             1234,
+		Transport:       "wstunnel",
+		TransportState:  "reconnecting",
+		TransportDetail: "wss://example.com:443",
+		// A failure text with a slash and a colon must survive intact.
+		TransportError: "wstunnel: dial /data/adb/wg-user/run/uid_1000.sock: i/o timeout",
+		Updated:        time.Unix(1763000000, 0),
+		Heartbeat:      time.Unix(1763000040, 0),
+	}
+
+	if err := Write(path, want); err != nil {
+		t.Fatalf("Write() unexpected error: %v", err)
+	}
+	got, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read() unexpected error: %v", err)
+	}
+
+	if got.TransportError != want.TransportError {
+		t.Errorf("TransportError = %q, want %q", got.TransportError, want.TransportError)
+	}
+	// The file stores Unix seconds, so compare instants at that precision.
+	if got.Heartbeat.Unix() != want.Heartbeat.Unix() {
+		t.Errorf("Heartbeat = %v (%d), want %d", got.Heartbeat, got.Heartbeat.Unix(), want.Heartbeat.Unix())
+	}
+	// The heartbeat is the last write, the updated stamp the last content
+	// change; the file must keep them apart.
+	if got.Updated.Unix() == got.Heartbeat.Unix() {
+		t.Errorf("Updated and Heartbeat are both %d, want two distinct stamps", got.Updated.Unix())
+	}
+}
+
 func TestWrite_Format(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state")
 
@@ -100,9 +137,46 @@ func TestWrite_Format(t *testing.T) {
 		"transport=wstunnel\n" +
 		"transport_state=connected\n" +
 		"transport_detail=wss://example.com:443\n" +
-		"updated=1763000000\n"
+		"transport_error=wstunnel: dial: i/o timeout\n" +
+		"updated=1763000000\n" +
+		"heartbeat=1763000040\n"
 	if string(data) != want {
 		t.Errorf("state file =\n%q\nwant\n%q", data, want)
+	}
+}
+
+func TestWriteRead_ZeroHeartbeatMeansUnknown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	s := sampleState()
+	s.Heartbeat = time.Time{}
+
+	if err := Write(path, s); err != nil {
+		t.Fatalf("Write() unexpected error: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read back state file: %v", err)
+	}
+
+	// The zero time must never leak into the file as -62135596800: shell
+	// readers would compute a ~6.9e10 second heartbeat age from it.
+	want := "pid=1234\n" +
+		"transport=wstunnel\n" +
+		"transport_state=connected\n" +
+		"transport_detail=wss://example.com:443\n" +
+		"transport_error=wstunnel: dial: i/o timeout\n" +
+		"updated=1763000000\n" +
+		"heartbeat=0\n"
+	if string(data) != want {
+		t.Errorf("state file =\n%q\nwant\n%q", data, want)
+	}
+
+	got, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read() unexpected error: %v", err)
+	}
+	if !got.Heartbeat.IsZero() {
+		t.Errorf("Heartbeat = %v, want the zero time", got.Heartbeat)
 	}
 }
 
@@ -205,6 +279,59 @@ func TestWrite_RejectsNewlineInDetail(t *testing.T) {
 	}
 }
 
+func TestWrite_RejectsNewlineInTransportError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"LF", "wstunnel: dial: i/o timeout\npid=666"},
+		{"CR", "wstunnel: dial: i/o timeout\rpid=666"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state")
+			s := sampleState()
+			s.TransportError = tc.text
+
+			err := Write(path, s)
+			if err == nil {
+				t.Fatal("Write() = nil error, want a rejection of a newline in TransportError")
+			}
+			if !strings.HasPrefix(err.Error(), "state:") {
+				t.Errorf("error = %q, want a %q prefix", err, "state:")
+			}
+			if !strings.Contains(err.Error(), "transport_error") {
+				t.Errorf("error = %q, want it to name the transport_error key", err)
+			}
+			if _, statErr := os.Stat(path); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("Write wrote a state file despite rejecting the error text: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestRead_OldFileWithoutNewKeys(t *testing.T) {
+	// A state file written before transport_error and heartbeat existed.
+	path := seedFile(t, "pid=1234\ntransport=wstunnel\ntransport_state=connected\ntransport_detail=wss://example.com:443\nupdated=1763000000\n")
+
+	got, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read() unexpected error: %v", err)
+	}
+	if got.TransportError != "" {
+		t.Errorf("TransportError = %q, want an empty string", got.TransportError)
+	}
+	if !got.Heartbeat.IsZero() {
+		t.Errorf("Heartbeat = %v, want the zero time", got.Heartbeat)
+	}
+	// The old keys must still be parsed.
+	if got.PID != 1234 || got.Transport != "wstunnel" || got.TransportState != "connected" {
+		t.Errorf("state = %+v, want the old keys parsed", got)
+	}
+	if got.Updated.Unix() != 1763000000 {
+		t.Errorf("Updated = %d, want 1763000000", got.Updated.Unix())
+	}
+}
+
 func TestRead_MissingFileReturnsError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state")
 
@@ -261,6 +388,19 @@ func TestRead_ValueMayContainEquals(t *testing.T) {
 	}
 	if want := "wss://example.com/events?token=a=b"; got.TransportDetail != want {
 		t.Errorf("TransportDetail = %q, want %q", got.TransportDetail, want)
+	}
+}
+
+func TestRead_RejectsInvalidHeartbeat(t *testing.T) {
+	path := seedFile(t, "pid=1234\nupdated=1763000000\nheartbeat=soon\n")
+
+	_, err := Read(path)
+	if err == nil {
+		t.Fatal("Read() = nil error, want an error for a non-numeric heartbeat")
+	}
+	want := "state: " + path + `: invalid heartbeat "soon"`
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q", err, want)
 	}
 }
 

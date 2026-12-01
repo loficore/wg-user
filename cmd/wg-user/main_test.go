@@ -258,6 +258,200 @@ func TestRealMain_VerboseDeviceLogsGoToStderr(t *testing.T) {
 	}
 }
 
+// TestDue pins the one decision that governs every state-file write: a content
+// change writes immediately, and an unchanged snapshot waits for the heartbeat.
+func TestDue(t *testing.T) {
+	orig := heartbeatEvery
+	heartbeatEvery = 10 * time.Second
+	t.Cleanup(func() { heartbeatEvery = orig })
+
+	base := state.State{
+		Transport:       config.ModeWstunnel,
+		TransportState:  "connected",
+		TransportDetail: "wss://example.com:443",
+	}
+	lastWrite := time.Unix(1763000000, 0)
+
+	tests := []struct {
+		name string
+		cur  state.State
+		now  time.Time
+		want bool
+	}{
+		{
+			name: "unchanged before the heartbeat",
+			cur:  base,
+			now:  lastWrite.Add(9 * time.Second),
+			want: false,
+		},
+		{
+			name: "unchanged at the heartbeat",
+			cur:  base,
+			now:  lastWrite.Add(10 * time.Second),
+			want: true,
+		},
+		{
+			name: "transport changed",
+			cur: state.State{
+				Transport:       config.ModeOff,
+				TransportState:  base.TransportState,
+				TransportDetail: base.TransportDetail,
+			},
+			now:  lastWrite,
+			want: true,
+		},
+		{
+			name: "transport state changed",
+			cur: state.State{
+				Transport:       base.Transport,
+				TransportState:  "reconnecting",
+				TransportDetail: base.TransportDetail,
+			},
+			now:  lastWrite,
+			want: true,
+		},
+		{
+			name: "transport detail changed",
+			cur: state.State{
+				Transport:       base.Transport,
+				TransportState:  base.TransportState,
+				TransportDetail: "wss://other.example.com:443",
+			},
+			now:  lastWrite,
+			want: true,
+		},
+		{
+			name: "transport error changed",
+			cur: state.State{
+				Transport:       base.Transport,
+				TransportState:  base.TransportState,
+				TransportDetail: base.TransportDetail,
+				TransportError:  "wstunnel: dial: i/o timeout",
+			},
+			now:  lastWrite,
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := due(base, tt.cur, lastWrite, tt.now); got != tt.want {
+				t.Errorf("due() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestChatterFilter pins the log-noise filter: wireproxy's per-lookup
+// "Resolving address for" line is dropped unless -v, every other line passes,
+// and Write always reports the full length so the standard logger never treats
+// a dropped line as a short write.
+func TestChatterFilter(t *testing.T) {
+	const (
+		chatter = "2026/12/02 10:00:00 Resolving address for example.com\n"
+		other   = "2026/12/02 10:00:00 dial proxy failed: peer nil\n"
+	)
+
+	tests := []struct {
+		name    string
+		verbose bool
+		in      string
+		want    string
+	}{
+		{
+			name:    "quiet drops resolution chatter",
+			verbose: false,
+			in:      chatter,
+			want:    "",
+		},
+		{
+			name:    "verbose keeps resolution chatter",
+			verbose: true,
+			in:      chatter,
+			want:    chatter,
+		},
+		{
+			name:    "quiet keeps other standard library lines",
+			verbose: false,
+			in:      other,
+			want:    other,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf syncBuffer
+			f := &chatterFilter{w: &buf, verbose: tt.verbose}
+
+			p := []byte(tt.in)
+			n, err := f.Write(p)
+			if err != nil {
+				t.Errorf("Write() error = %v, want nil", err)
+			}
+			if n != len(p) {
+				t.Errorf("Write() = %d, want len(p) = %d", n, len(p))
+			}
+			if got := buf.String(); got != tt.want {
+				t.Errorf("output = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestRealMain_WritesHeartbeatWhileIdle proves the daemon is visibly alive: with
+// nothing changing, the state file's heartbeat must advance while updated keeps
+// its old meaning (the last content change). heartbeatEvery is shortened so the
+// test does not wait ten seconds for one extra write.
+func TestRealMain_WritesHeartbeatWhileIdle(t *testing.T) {
+	orig := heartbeatEvery
+	heartbeatEvery = 50 * time.Millisecond
+	t.Cleanup(func() { heartbeatEvery = orig })
+
+	root, configPath := stageConfig(t, "testdata/off.conf")
+	statePath := filepath.Join(root, "run", "state")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done, stdout, stderr := startRun(ctx, "run", "-c", configPath)
+	waitForFile(t, statePath, 5*time.Second)
+
+	first, err := state.Read(statePath)
+	if err != nil {
+		t.Fatalf("state.Read(%s) unexpected error: %v", statePath, err)
+	}
+
+	// Heartbeat and updated are Unix seconds, so the first poll may land in the
+	// same second. Keep reading until a write lands in the next one.
+	deadline := time.Now().Add(5 * time.Second)
+	var second state.State
+	for {
+		second, err = state.Read(statePath)
+		if err != nil {
+			t.Fatalf("state.Read(%s) unexpected error: %v", statePath, err)
+		}
+		if second.Heartbeat.After(first.Heartbeat) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("heartbeat did not advance past %v within 5s; first: %+v; latest: %+v",
+				first.Heartbeat, first, second)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if !second.Updated.Equal(first.Updated) {
+		t.Errorf("updated = %v, want it to stay %v: only the heartbeat may advance while idle",
+			second.Updated, first.Updated)
+	}
+
+	cancel()
+	if code := waitForExit(t, done, stdout, stderr); code != 0 {
+		t.Fatalf("realMain() = %d, want 0; stdout: %s; stderr: %s",
+			code, stdout.String(), stderr.String())
+	}
+}
+
 // TestNewLogger pins the -v gate: both callbacks are wired (wireguard-go picks
 // the level by which callbacks exist), so Verbosef itself must drop its lines
 // when -v is absent.

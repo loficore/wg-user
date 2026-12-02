@@ -464,7 +464,7 @@ Expected: FAIL（断言找不到文本）
 - [ ] **Step 3: 实现**
 
 - `App.tsx`：`parseLastError` 取第一个 `/^last error:\s*(.*)$/` 的捕获；`parseHeartbeatAge` 取 `/^heartbeat:\s*(\d+)s ago$/`；把这两类行加入 `meta` 的排除正则（`^(?:last log:|transport:|last error:|heartbeat:)`）。
-- Transport 行下方：`lastError` 非空 → `<div class="text-rose-400 text-xs mt-1 break-all">{t('transport.lastError', { msg: lastError })}</div>`；`age > 30` → 同色 `{t('transport.stale', { secs: age })}`。
+- Transport 行下方：`lastError` 非空 → `<div class="text-rose-400 text-xs mt-1 break-all">{t('transport.lastError', { msg: lastError })}</div>`；`age > 45`（与 `WGU_HEARTBEAT_TIMEOUT` 的默认值一致）→ 同色 `{t('transport.stale', { secs: age })}`。
 - i18n：`'transport.lastError': 'Last error: {msg}'` / `'最近错误：{msg}'`；`'transport.stale': 'No heartbeat for {secs}s — the daemon may be frozen'` / `'{secs}s 无心跳，进程可能已被冻结'`。
 - `make webui` 重新生成 `webroot/`。
 

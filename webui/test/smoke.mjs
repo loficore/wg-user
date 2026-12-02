@@ -7,9 +7,12 @@
 // bridge overload, a truncated command, a mis-parsed status line).
 //
 // Several renders are covered: a running daemon with a connected transport,
-// off mode (`udp (off)`), a stopped daemon (no transport line at all), and one
+// off mode (`udp (off)`), a stopped daemon (no transport line at all), one
 // running render per remaining transport state plus the paren-less
-// `transport: unknown` form.
+// `transport: unknown` form, and the two optional status lines from the
+// runtime-observability work: `last error:` and a stale `heartbeat: <N>s ago`
+// (with and without the daemon's own WARN line, and one age below the stale
+// threshold).
 //
 // Usage: node test/smoke.mjs [path/to/app.js] [en|zh]
 
@@ -44,6 +47,52 @@ const STATUS_STOPPED = [`${PREFIX}wg-user: stopped`, ''].join('\n');
 
 // off mode: the daemon runs but has no transport, so it reports `off`.
 const STATUS_OFF_MODE = [RUNNING, `${PREFIX}transport: udp (off)`, ''].join('\n');
+
+// `status` writes through log_info/log_warn, so a WARN line carries its own
+// level and spacing.
+const WARN_PREFIX = '2026-11-14T20:00:00+0800 WARN  wg-user: ';
+
+// A failing transport plus a heartbeat that is older than the daemon's
+// WGU_HEARTBEAT_TIMEOUT (45 s): the card must surface both facts.
+const STATUS_STALE = [
+    RUNNING,
+    `${PREFIX}transport: wss://example.com:443 (reconnecting)`,
+    `${PREFIX}last error: wstunnel: dial: i/o timeout`,
+    `${PREFIX}heartbeat: 47s ago`,
+    '',
+].join('\n');
+
+// The same, as the daemon actually prints it once the age passes the
+// threshold: the extra spaces after the colons pin the parsers' whitespace
+// tolerance, and the WARN line must not reach the DOM raw.
+const STATUS_WEDGED = [
+    RUNNING,
+    `${PREFIX}transport: wss://example.com:443 (reconnecting)`,
+    `${PREFIX}last error:  wstunnel: dial: i/o timeout`,
+    `${PREFIX}heartbeat:  47s ago`,
+    `${WARN_PREFIX}daemon heartbeat is 47s old; it may be frozen or wedged`,
+    '',
+].join('\n');
+
+// Healthy: a heartbeat that is fresh. It must not render the stale line, and
+// the raw heartbeat line must not leak into the meta text.
+const STATUS_FRESH = [
+    RUNNING,
+    `${PREFIX}transport: 127.0.0.1:51820 (connected)`,
+    `${PREFIX}heartbeat: 3s ago`,
+    '',
+].join('\n');
+
+// Older than a fresh heartbeat but younger than the daemon's
+// WGU_HEARTBEAT_TIMEOUT (45 s): the card must stay quiet. This fixture pins
+// the threshold itself — a threshold of 30 s (or lower) would render the
+// stale line here.
+const STATUS_NEAR_STALE = [
+    RUNNING,
+    `${PREFIX}transport: 127.0.0.1:51820 (connected)`,
+    `${PREFIX}heartbeat: 40s ago`,
+    '',
+].join('\n');
 
 const statusFor = (transportLine) => [RUNNING, `${PREFIX}${transportLine}`, ''].join('\n');
 
@@ -147,6 +196,10 @@ const transportRow = (html) => {
 const running = await render(STATUS_RUNNING);
 const offMode = await render(STATUS_OFF_MODE);
 const stopped = await render(STATUS_STOPPED);
+const stale = await render(STATUS_STALE);
+const wedged = await render(STATUS_WEDGED);
+const fresh = await render(STATUS_FRESH);
+const nearStale = await render(STATUS_NEAR_STALE);
 
 const states = [];
 for (const fixture of STATE_FIXTURES) {
@@ -187,6 +240,39 @@ const checks = [
     ['off mode: transport row shows off', /Off|未启用/.test(transportRow(offMode.html))],
     ['off mode: transport is not unknown', !/Unknown|未知/.test(transportRow(offMode.html))],
 
+    // The last transport error and a stale heartbeat, rendered under the
+    // transport row (runtime-observability §4.9).
+    [
+        'stale: last error is rendered',
+        /Last error: wstunnel: dial: i\/o timeout|最近错误：wstunnel: dial: i\/o timeout/.test(
+            stale.html,
+        ),
+    ],
+    ['stale: heartbeat age is rendered', /No heartbeat for 47s|47s 无心跳/.test(stale.html)],
+    ['stale: both extra lines are rose', (stale.html.match(/text-rose-400/g) ?? []).length >= 2],
+    ['stale: raw last error line stays out of the meta', !stale.html.includes('last error: wstunnel')],
+    ['stale: raw heartbeat line stays out of the meta', !stale.html.includes('heartbeat:')],
+    [
+        'wedged: the translated stale line is rendered',
+        /No heartbeat for 47s|47s 无心跳/.test(wedged.html),
+    ],
+    ['wedged: the raw WARN line is not rendered', !wedged.html.includes('daemon heartbeat is')],
+    ['fresh: no last error is invented', !/Last error|最近错误/.test(fresh.html)],
+    ['fresh: a fresh heartbeat is not stale', !/No heartbeat|无心跳/.test(fresh.html)],
+    ['fresh: raw heartbeat line stays out of the meta', !fresh.html.includes('heartbeat:')],
+    [
+        'near-stale: 40s is below the 45s threshold and renders no stale line',
+        !/No heartbeat|无心跳/.test(nearStale.html),
+    ],
+    [
+        'running: absent error and heartbeat render nothing',
+        !/Last error|最近错误/.test(running.html) && !/No heartbeat|无心跳/.test(running.html),
+    ],
+    [
+        'stopped: absent error and heartbeat render nothing',
+        !/Last error|最近错误/.test(stopped.html) && !/No heartbeat|无心跳/.test(stopped.html),
+    ],
+
     // One fixture per transport state: a wrong or missing mapping shows up as
     // Unknown here (or as a raw state string).
     ...states.flatMap(({ name, label, detail, row }) => {
@@ -204,13 +290,19 @@ for (const [name, ok] of checks) {
 }
 const callCount =
     running.calls.length + offMode.calls.length + stopped.calls.length +
+    stale.calls.length + wedged.calls.length + fresh.calls.length +
+    nearStale.calls.length +
     states.reduce((n, s) => n + s.calls, 0);
-console.log(`--- ${callCount} exec calls over ${3 + states.length} renders, lang=${LANG}`);
+console.log(`--- ${callCount} exec calls over ${7 + states.length} renders, lang=${LANG}`);
 
 if (failed) {
     console.log(`\n--- running render ---\n${running.html.slice(0, 2000)}`);
     console.log(`\n--- off-mode render ---\n${offMode.html.slice(0, 2000)}`);
     console.log(`\n--- stopped render ---\n${stopped.html.slice(0, 2000)}`);
+    console.log(`\n--- stale render ---\n${stale.html.slice(0, 2000)}`);
+    console.log(`\n--- wedged render ---\n${wedged.html.slice(0, 2000)}`);
+    console.log(`\n--- fresh render ---\n${fresh.html.slice(0, 2000)}`);
+    console.log(`\n--- near-stale render ---\n${nearStale.html.slice(0, 2000)}`);
     for (const { name, row } of states) console.log(`\n--- ${name} transport row ---\n${row}`);
 }
 process.exit(failed ? 1 : 0);

@@ -181,7 +181,8 @@ heartbeat: <N>s ago         ← 仅当 heartbeat 键存在（旧 daemon 不打�
 - 从 `wg-user status` 的输出现有解析里再取两行：`last error:` 与
   `heartbeat: <N>s ago`（并把这两行从 `meta` 的拼接里排除）。
 - Transport 行下方：有错误时显示 `Last error: …`（rose 色，与状态点一致）；
-  心跳 > 30 s 时显示"Ns 无心跳，进程可能已被冻结"（rose 色）。
+  心跳 > 45 s（与 `WGU_HEARTBEAT_TIMEOUT` 的默认值一致）时显示"Ns 无心跳，
+  进程可能已被冻结"（rose 色）。
 - i18n 新增两个键（en/zh）：`transport.lastError`、`transport.stale`。
 
 ## 5. 被否决的方案

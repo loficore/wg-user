@@ -40,9 +40,11 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          # Pinned to the 1.26 series (.tool-versions says 1.26.5), never
-          # `stable`, so a new Go major cannot land in a release unreviewed.
-          go-version: '1.26.x'
+          # Same file CI uses; `make verify` keeps it equal to the golang line
+          # in .tool-versions. Never `stable`, so a new Go major cannot land
+          # in a release unreviewed. No -race here: release builds are not
+          # tests.
+          go-version-file: .go-version
 
       - uses: actions/cache@v6
         with:

@@ -166,8 +166,9 @@ package-only: check-bins webui
 
 # No Go toolchain and no built binaries required: syntax-check every script
 # with the interpreter named in its shebang, then run the shell suites (CLI,
-# installer/uninstaller, watchdog and the archive check). Each is skipped only
-# when its file is absent, so a deleted suite cannot pass silently.
+# installer/uninstaller, watchdog and the archive check). Every suite is named
+# explicitly and must exist: a renamed or deleted suite fails here instead of
+# being skipped, because a gate that silently disappears is worse than no gate.
 verify:
 	@echo "==> syntax checks (interpreter from the shebang)..."
 	@ok=0; fail=0; \
@@ -184,7 +185,8 @@ verify:
 	if [ $$fail -gt 0 ]; then echo "$$fail file(s) failed syntax"; exit 1; fi
 	@echo "==> shell tests..."
 	@for t in test/shell/cli_test.sh test/shell/install_test.sh test/shell/watchdog_test.sh test/shell/archive_test.sh; do \
-	    if [ -f "$$t" ]; then echo "  running $$t"; sh "$$t" || exit 1; fi; \
+	    if [ -f "$$t" ]; then echo "  running $$t"; sh "$$t" || exit 1; \
+	    else echo "  MISSING: $$t (a suite may not be skipped)"; exit 1; fi; \
 	done
 	@echo "==> toolchain pin..."
 	@set -e; \

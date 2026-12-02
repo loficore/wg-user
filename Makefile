@@ -25,8 +25,11 @@ PKG_FILES := module.prop customize.sh uninstall.sh sepolicy.rule service.sh wg-u
 # the archive root, exactly as zipinfo -1 prints them. The list is deliberately
 # runtime-only: docs/, LICENSE and sepolicy.rule are packaged but not asserted
 # (a missing doc degrades the package, a missing script/binary breaks it).
+# common/watchdog.sh is required because service.sh copies it to
+# wg-user-reload at boot and aborts under `set -eu` when that copy fails.
 PKG_REQUIRED := module.prop wg-user service.sh customize.sh uninstall.sh \
-	common/util.sh common/abi.sh webroot/app.js webroot/index.html \
+	common/util.sh common/abi.sh common/watchdog.sh \
+	webroot/app.js webroot/index.html \
 	etc/wireproxy.conf.example \
 	bin/arm64-v8a/wg-user bin/armeabi-v7a/wg-user \
 	bin/x86_64/wg-user bin/x86/wg-user
@@ -41,7 +44,7 @@ help:
 	@echo "make webui      - rebuild the Preact+Tailwind KSU WebUI (needs node)"
 	@echo "make clean      - remove build artifacts"
 	@echo "make package    - zip the module for distribution (after build)"
-	@echo "make verify     - shell syntax checks (+ CLI/install tests when present)"
+	@echo "make verify     - shell syntax checks + the CLI/install/watchdog/archive suites"
 	@echo "make interop    - run the tests against the real wstunnel v11 server (needs $(BIN)/interop/wstunnel)"
 
 build: build-go
@@ -162,8 +165,9 @@ package-only: check-bins webui
 	@ls -lh $(DIST)
 
 # No Go toolchain and no built binaries required: syntax-check every script
-# with the interpreter named in its shebang, then run the shell suites that
-# Tasks 11 and 12 add (skipped while they do not exist yet).
+# with the interpreter named in its shebang, then run the shell suites (CLI,
+# installer/uninstaller, watchdog and the archive check). Each is skipped only
+# when its file is absent, so a deleted suite cannot pass silently.
 verify:
 	@echo "==> syntax checks (interpreter from the shebang)..."
 	@ok=0; fail=0; \
@@ -179,7 +183,7 @@ verify:
 	done; \
 	if [ $$fail -gt 0 ]; then echo "$$fail file(s) failed syntax"; exit 1; fi
 	@echo "==> shell tests..."
-	@for t in test/shell/cli_test.sh test/shell/install_test.sh test/shell/watchdog_test.sh; do \
+	@for t in test/shell/cli_test.sh test/shell/install_test.sh test/shell/watchdog_test.sh test/shell/archive_test.sh; do \
 	    if [ -f "$$t" ]; then echo "  running $$t"; sh "$$t" || exit 1; fi; \
 	done
 	@echo "==> toolchain pin..."

@@ -109,11 +109,20 @@ epoch_now() {
 
 # heartbeat_age — echo the daemon's heartbeat age in seconds, or nothing when
 # the heartbeat is unknown. Unknown is the contract in internal/state: a
-# missing key, the 0 sentinel and a non-numeric value are not a number of
-# seconds, so no age can be derived from them.
+# missing key, the 0 sentinel, a non-numeric value and a non-canonical spelling
+# (a leading zero) are not a number of seconds, so no age can be derived from
+# them.
 heartbeat_age() {
-    _hb=$(decimal "$(state_value heartbeat)")
+    _hb_raw=$(state_value heartbeat)
+    _hb=$(decimal "$_hb_raw")
     if [ -z "$_hb" ] || [ "$_hb" = 0 ]; then
+        return 0
+    fi
+    # The daemon writes the heartbeat with %d, so a non-canonical spelling (a
+    # leading zero) is corruption, not the number it resembles. Report it as
+    # unknown rather than inventing an age from it, and keep "009" away from
+    # `$(( ))`, where mksh reads it as an invalid octal and aborts.
+    if [ "$_hb_raw" != "$_hb" ]; then
         return 0
     fi
     _now=$(epoch_now)
@@ -231,7 +240,10 @@ lock_holder() {
 #
 # Fail-safe: when /proc/<pid>/stat cannot be read or parsed, the generation
 # cannot be disproved, so the lock is treated as live. Stealing a live lock is
-# worse than waiting out one we cannot judge.
+# worse than waiting out one we cannot judge. That does not cover a recorded
+# start that is not a number: the writer records either a starttime or
+# "unknown", so junk in that file is positive evidence of corruption and the
+# lock is stale.
 lock_is_live() {
     _pid=$1
     kill -0 "$_pid" 2>/dev/null || return 1
@@ -257,8 +269,13 @@ lock_is_live() {
         return 0
     fi
     _start_rec=$(decimal "$_start_rec")
+    # Junk in start is a corrupt lock, not a live one: fail-safe applies to a
+    # /proc value we could not read, never to a file this code wrote itself.
+    if [ -z "$_start_rec" ]; then
+        return 1
+    fi
     _start_now=$(decimal "$_start_now")
-    if [ -z "$_start_rec" ] || [ -z "$_start_now" ]; then
+    if [ -z "$_start_now" ]; then
         return 0
     fi
     if [ "$_start_rec" = "$_start_now" ]; then
@@ -580,22 +597,43 @@ cmd_restart() {
 }
 
 cmd_reload() {
+    # The lock is taken before anything else: the sentinel check and the
+    # restart below must not race a concurrent start/stop. cmd_restart takes
+    # the same lock again, which is re-entrant.
+    lock_acquire || return 1
+
+    # A stopped daemon is not to be resurrected by a reload: the user asked for
+    # it to be down, and the watcher's health sample can be up to one interval
+    # old, so a `stop` landing inside it would be undone by the restart this
+    # command performs. A reload while stopped is a no-op, not an error.
+    if [ -f "$STOPPEDFILE" ]; then
+        log_info "wg-user was stopped by the user; not reloading"
+        lock_release
+        return 0
+    fi
+
     if [ ! -f "$CONF" ]; then
         log_err "no config at $CONF"
+        lock_release
         return 1
     fi
     if [ ! -x "$BIN" ]; then
         log_err "binary not installed: $BIN"
+        lock_release
         return 1
     fi
     log_info "configtest $CONF"
     # configtest explains a bad file on stderr; its "Config OK" is noise here.
     if ! "$BIN" configtest -c "$CONF" >/dev/null; then
         log_err "configtest FAILED; not reloading. See $LOG for details."
+        lock_release
         return 1
     fi
     log_info "config OK; restarting"
     cmd_restart
+    _reload_rc=$?
+    lock_release
+    return "$_reload_rc"
 }
 
 # ---------- reporting ----------
@@ -650,35 +688,25 @@ cmd_status() {
         log_info "last error: $err"
     fi
 
-    # heartbeat=0, a missing key (0.3.2's state file) and a non-numeric value
-    # all mean "unknown": the age is not a number of seconds. Stay silent
-    # rather than warn — an old daemon is not a wedged one. The case pattern
-    # also keeps the arithmetic below from ever seeing a non-number.
-    hb=$(state_value heartbeat)
-    case "$hb" in
-        ''|*[!0-9]*) : ;;
-        *)
-            if [ "$hb" -eq 0 ]; then
-                :
-            else
-                _now=$(epoch_now)
-                # No usable clock: the age is unknown, so say nothing rather
-                # than claim a fresh heartbeat.
-                if [ "$_now" -gt 0 ]; then
-                    _age=$((_now - hb))
-                    # A heartbeat in the future means the clock moved backwards;
-                    # a negative age would read as healthy and as nonsense.
-                    if [ "$_age" -lt 0 ]; then
-                        _age=0
-                    fi
-                    log_info "heartbeat: ${_age}s ago"
-                    if [ "$_age" -gt "${WGU_HEARTBEAT_TIMEOUT:-45}" ]; then
-                        log_warn "daemon heartbeat is ${_age}s old; it may be frozen or wedged"
-                    fi
-                fi
-            fi
-            ;;
-    esac
+    # heartbeat=0, a missing key (0.3.2's state file), a non-numeric value, a
+    # non-canonical spelling like "009" and no usable clock all mean "unknown":
+    # heartbeat_age returns nothing for them, so stay silent rather than warn —
+    # an old daemon is not a wedged one. heartbeat_age is the only place the
+    # value is normalised, so a leading zero can never reach `$(( ))` (mksh
+    # reads "009" as an invalid octal and would abort the whole command).
+    _age=$(heartbeat_age)
+    if [ -n "$_age" ]; then
+        log_info "heartbeat: ${_age}s ago"
+        # The override comes from the environment: normalise it like
+        # cmd_healthcheck does, or `test` fails on junk and aborts under -e.
+        _timeout=$(decimal "${WGU_HEARTBEAT_TIMEOUT:-45}")
+        if [ -z "$_timeout" ]; then
+            _timeout=45
+        fi
+        if [ "$_age" -gt "$_timeout" ]; then
+            log_warn "daemon heartbeat is ${_age}s old; it may be frozen or wedged"
+        fi
+    fi
     return 0
 }
 

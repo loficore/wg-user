@@ -257,6 +257,28 @@ $out"
 must_contain 'heartbeat: 0s ago' "$out"
 must_not_contain 'heartbeat: -' "$out"
 
+# 10e. a heartbeat written with a leading zero must not abort status: mksh (and
+# bash's $(( ))) reads "009" as an invalid octal and kills the whole command
+# under `set -e`, which is the one thing a status command may never do. The
+# daemon writes the heartbeat with %d, so a leading zero is corruption, not the
+# number it resembles: heartbeat_age reports it as unknown and status prints no
+# age at all. Reading 009 as the decimal 9 would print "heartbeat: 9s ago" (or
+# a 1970-era age) as if it were real, which is what "no bogus number" rules out.
+printf '== status (heartbeat with a leading zero)\n'
+now=$(date +%s)
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\ntransport_detail=wss://example.com:443\ntransport_error=\nupdated=%s\nheartbeat=009\n' \
+    "$pid" "$now" > "$MOD/run/state"
+rc=0
+out=$(cli status) || rc=$?
+[ "$rc" -eq 0 ] || fail "status (leading-zero heartbeat): exit $rc, want 0
+$out"
+must_contain "wg-user: running (pid $pid)" "$out"
+# No age line at all: 009 is unknown, not a number of seconds. A parsing bug
+# that read it as 9 would print "heartbeat: 9s ago"; the decimal() normalise
+# would print a 1970-era age. Both are the bogus number this case forbids.
+must_not_contain 'heartbeat:' "$out"
+must_not_contain '9s ago' "$out"
+
 # ---------- log ----------
 
 printf '== log 5\n'
@@ -469,8 +491,8 @@ $out"
 
 # 11f. a heartbeat written with a leading zero must not crash the script: mksh
 # reads "09" as an invalid octal and aborts under `set -e`, which would leave
-# the watchdog with no answer at all. The value comes from a file anything can
-# write, so it is parsed as a decimal number.
+# the watchdog with no answer at all. The daemon writes %d, so 09 is corruption,
+# not the number 9: heartbeat_age reports it as unknown and the daemon as stale.
 printf '== healthcheck (heartbeat with a leading zero)\n'
 printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\nupdated=%s\nheartbeat=09\n' \
     "$pid" "$now" > "$MOD/run/state"
@@ -495,6 +517,23 @@ out=$(cli_out healthcheck) || rc=$?
 [ "$rc" -eq 1 ] || fail "healthcheck (foreign pid): exit $rc, want 1
 $out"
 [ "$out" = dead ] || fail "healthcheck (foreign pid): stdout '$out', want 'dead'"
+
+# A pidfile that names a pid which has already exited: the daemon is dead even
+# though run/state still looks fresh (a crashed daemon leaves both behind).
+# The dead branch is the one the watchdog acts on, so it must answer `dead`.
+printf '== healthcheck (pidfile naming an exited pid)\n'
+sh -c 'exit 0' &
+_dead=$!
+wait "$_dead" 2>/dev/null || true
+now=$(date +%s)
+printf 'pid=%s\ntransport=wstunnel\ntransport_state=connected\nupdated=%s\nheartbeat=%s\n' \
+    "$_dead" "$now" "$now" > "$MOD/run/state"
+printf '%s\n' "$_dead" > "$MOD/run/wg-user.pid"
+rc=0
+out=$(cli_out healthcheck) || rc=$?
+[ "$rc" -eq 1 ] || fail "healthcheck (exited pid): exit $rc, want 1
+$out"
+[ "$out" = dead ] || fail "healthcheck (exited pid): stdout '$out', want 'dead'"
 
 # 11d. run/stopped wins over everything: the user asked for the daemon to be
 # down, so a missing pidfile is not "dead" and an old heartbeat is not
@@ -599,6 +638,32 @@ out=$(cli start) || rc=$?
 $out"
 [ -f "$MOD/run/stopped" ] || fail "a failed start erased run/stopped"
 chmod 0755 "$MOD/bin/wg-user"
+
+# ---------- h3. reload while stopped is a no-op ----------
+# A user `stop` writes run/stopped; the watcher's health sample can be up to one
+# interval old, so a `reload` (from the watcher's config branch, or a human)
+# would otherwise restart the daemon and erase the sentinel. `reload` checks the
+# sentinel first, under the lock, and returns 0 without touching anything.
+
+printf '== h3. reload while stopped does not restart the daemon\n'
+[ -f "$MOD/run/stopped" ] || fail "test fixture: run/stopped is missing before the reload case"
+runs_before=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_before=0
+tests_before=$(grep -c '^configtest' "$MOD/run/stub-calls" 2>/dev/null) || tests_before=0
+rc=0
+out=$(cli reload) || rc=$?
+[ "$rc" -eq 0 ] || fail "reload while stopped: exit $rc, want 0
+$out"
+[ ! -e "$MOD/run/wg-user.pid" ] || fail "reload while stopped started the daemon"
+[ -f "$MOD/run/stopped" ] || fail "reload while stopped removed the stop sentinel"
+runs_after=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_after=0
+[ "$runs_after" = "$runs_before" ] \
+    || fail "reload while stopped launched a daemon ($runs_before -> $runs_after run calls):
+$out"
+tests_after=$(grep -c '^configtest' "$MOD/run/stub-calls" 2>/dev/null) || tests_after=0
+[ "$tests_after" = "$tests_before" ] \
+    || fail "reload validated the config while stopped; the sentinel check must come before any validation:
+$out"
+must_contain 'stopped by the user' "$out"
 
 # ---------- i. a lock held by a live stranger is stale ----------
 # A lock in /data/adb outlives crashes and reboots. After a reboot the recorded
@@ -917,6 +982,42 @@ kill -KILL "$start_holder" 2>/dev/null || true
 wait "$start_holder" 2>/dev/null || true
 rm -rf "$MOD/run/lock"
 
+# n3. A recorded start that is not a number is corruption, not a live lock.
+# The writer records either the pid's starttime or "unknown", so junk in the
+# file proves its writer never reached the commit point. Treating it as live
+# (the fail-safe for an unreadable /proc) wedges the module for the whole 5 s
+# lock budget, and then every later command fails the same way.
+printf '== n3. a lock whose recorded start is not a number is stolen\n'
+sleep 60 >/dev/null 2>&1 &
+start_holder=$!
+mkdir -p "$MOD/run/lock"
+printf '%s\n' "$start_holder" > "$MOD/run/lock/pid"
+cat /proc/sys/kernel/random/boot_id > "$MOD/run/lock/boot"
+printf 'garbage\n' > "$MOD/run/lock/start"
+_t0=$(date +%s)
+rc=0
+out=$(cli start) || rc=$?
+_t1=$(date +%s)
+[ "$rc" -eq 0 ] || fail "start (lock with a non-numeric start): exit $rc, want 0
+$out"
+# A live-looking lock costs the waiter its whole 5 s budget before it gives up;
+# stealing it up front is the ~1 s start the other lock cases take.
+[ "$((_t1 - _t0))" -le 4 ] \
+    || fail "start waited $((_t1 - _t0))s on a corrupt lock; a non-numeric start must be stolen at once
+$out"
+kill -0 "$start_holder" 2>/dev/null \
+    || fail "start killed the lock's holder (pid $start_holder is gone)"
+[ ! -e "$MOD/run/lock" ] || fail "the corrupt lock was left behind"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null \
+    || fail "start (non-numeric start): pid $daemon_pid is not alive"
+kill -KILL "$start_holder" 2>/dev/null || true
+wait "$start_holder" 2>/dev/null || true
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (after the corrupt-lock case): exit $rc, want 0
+$out"
+
 # ---------- start rotates an oversized log instead of discarding it ----------
 # `start` truncates log/wg-user.log with `>`, so a log that grew past 1 MiB
 # would lose its evidence there. rotate_log moves it aside first and keeps
@@ -924,6 +1025,29 @@ rm -rf "$MOD/run/lock"
 # chain of files on a 2 GiB partition.
 
 printf '== log rotation\n'
+
+# 12a. A log below the limit is left alone. The >1 MiB cases below cannot see
+# the rotate-always mutant: only a small log can tell "move an oversized log"
+# from "move the log".
+printf '== a small log is not rotated\n'
+rm -f "$MOD/log/wg-user.log.1"
+printf 'SMALL-LOG-MARKER\n' > "$MOD/log/wg-user.log"
+small=$(wc -c < "$MOD/log/wg-user.log" | tr -d ' ')
+[ "$small" -lt 1048576 ] || fail "test fixture: log is $small bytes, want < 1 MiB"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (small log): exit $rc, want 0
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+[ ! -f "$MOD/log/wg-user.log.1" ] \
+    || fail "start rotated a $small-byte log; only a log larger than 1 MiB is rotated"
+grep -q 'stub log line 0' "$MOD/log/wg-user.log" \
+    || fail "the fresh log does not hold the new daemon's output"
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (after the small-log case): exit $rc, want 0
+$out"
+
 # 12. start moves a >1 MiB log to wg-user.log.1 before truncating the log.
 big_log OLD-LOG-MARKER
 old_size=$(wc -c < "$MOD/log/wg-user.log" | tr -d ' ')
@@ -966,6 +1090,63 @@ rc=0
 out=$(cli stop) || rc=$?
 [ "$rc" -eq 0 ] || fail "stop (after the second rotation): exit $rc, want 0
 $out"
+
+# The size test is `-gt 1048576`: the limit itself is kept and one byte over
+# is rotated. Both sides are pinned — a `-ge` mutant looks exactly like the
+# oversized cases above.
+printf '== log rotation boundary: exactly 1 MiB is kept\n'
+rm -f "$MOD/log/wg-user.log.1"
+dd if=/dev/zero bs=1024 count=1024 2>/dev/null | tr '\0' 'x' > "$MOD/log/wg-user.log"
+size=$(wc -c < "$MOD/log/wg-user.log" | tr -d ' ')
+[ "$size" -eq 1048576 ] || fail "test fixture: log is $size bytes, want exactly 1048576"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (exact 1 MiB log): exit $rc, want 0
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+[ ! -f "$MOD/log/wg-user.log.1" ] \
+    || fail "start rotated a log of exactly 1048576 bytes; the limit itself is kept (-gt, not -ge)"
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (after the exact-boundary case): exit $rc, want 0
+$out"
+
+printf '== log rotation boundary: one byte over 1 MiB is rotated\n'
+{ dd if=/dev/zero bs=1024 count=1024 2>/dev/null; printf 'y'; } | tr '\0' 'x' > "$MOD/log/wg-user.log"
+size=$(wc -c < "$MOD/log/wg-user.log" | tr -d ' ')
+[ "$size" -eq 1048577 ] || fail "test fixture: log is $size bytes, want 1048577"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "start (1048577-byte log): exit $rc, want 0
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+[ -f "$MOD/log/wg-user.log.1" ] \
+    || fail "start did not rotate a log of 1048577 bytes; one byte over the limit is rotated"
+rotated=$(wc -c < "$MOD/log/wg-user.log.1" | tr -d ' ')
+[ "$rotated" -ge 1048577 ] \
+    || fail "rotated log is $rotated bytes, want >= 1048577 (the old bytes must be kept)"
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "stop (after the one-byte-over case): exit $rc, want 0
+$out"
+
+# ---------- help lists the subcommands ----------
+
+# The usage text is the header comment of this script, and the watchdog (and
+# every user with a broken install) finds `healthcheck` there. A subcommand
+# that exists but is not listed is a subcommand nobody finds.
+
+printf '== help lists healthcheck\n'
+rc=0
+out=$(cli help) || rc=$?
+[ "$rc" -eq 0 ] || fail "help: exit $rc, want 0
+$out"
+must_contain 'healthcheck' "$out"
+rc=0
+out=$(cli) || rc=$?
+[ "$rc" -eq 0 ] || fail "no argument: exit $rc, want 0
+$out"
+must_contain 'healthcheck' "$out"
 
 # ---------- version ----------
 

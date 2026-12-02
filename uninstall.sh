@@ -86,7 +86,13 @@ if [ -n "$_watched" ]; then
     # the stop writes. Escalate once, then wait briefly for the kernel to reap
     # it. SIGKILL cannot corrupt the module: its child is killed by the watcher
     # trap or by the stop below.
-    if kill -0 "$_wpid" 2>/dev/null; then
+    #
+    # The pid was proven ours up to 5 s ago, and a lot can happen to it in
+    # 5 s: the receipt of the TERM may have made it exec another program (the
+    # trap runs after the current child), or the pid may have been recycled.
+    # Re-prove it immediately before the KILL; if it is no longer the watcher,
+    # leave it alone and let the normal path continue.
+    if kill -0 "$_wpid" 2>/dev/null && watcher_is_ours "$_wpid"; then
         kill -KILL "$_wpid" 2>/dev/null || true
         _i=0
         while [ "$_i" -lt 20 ] && kill -0 "$_wpid" 2>/dev/null; do

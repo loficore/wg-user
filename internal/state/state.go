@@ -10,7 +10,7 @@
 //	transport=wstunnel
 //	transport_state=connected
 //	transport_detail=wss://example.com:443
-//	transport_error=wstunnel: dial: i/o timeout
+//	transport_error=wstunnel: dial wss://example.com:443: i/o timeout
 //	updated=1763000000
 //	heartbeat=1763000040
 //

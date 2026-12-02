@@ -499,9 +499,11 @@ var (
 	errorUserinfo = regexp.MustCompile(`(wss?://)[^/@\s]+@`)
 )
 
-// LastError returns the most recent dial or handshake failure, sanitised to a
-// single line of at most 200 bytes, or "" when the current attempt has not
-// failed. It is safe to call at any time, including while Run is reconnecting.
+// LastError returns the most recent transport failure — a dial or handshake
+// error, or a "connection lost: …" from an established connection that died —
+// sanitised to a single line of at most 200 bytes, or "" when the current
+// attempt has not failed. It is safe to call at any time, including while Run
+// is reconnecting.
 func (c *Client) LastError() string {
 	c.lastErrMu.Lock()
 	defer c.lastErrMu.Unlock()

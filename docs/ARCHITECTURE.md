@@ -223,10 +223,10 @@ The shell CLI keeps the process boundary thin:
 
 | Subcommand | Behaviour |
 |---|---|
-| `start` | Takes `run/lock`, clears `run/stopped`, then `nohup bin/wg-user run -c etc/wireproxy.conf > log/wg-user.log 2>&1 &`; writes `run/wg-user.pid` (temp + rename), sets `oom_score_adj=-1000`, re-checks liveness after 1 s |
+| `start` | Takes `run/lock`, clears `run/stopped`, rotates `log/wg-user.log` to `log/wg-user.log.1` first if it is larger than 1 MiB (one backup is kept; a second rotation overwrites it), then `nohup bin/wg-user run -c etc/wireproxy.conf > log/wg-user.log 2>&1 &`; writes `run/wg-user.pid` (temp + rename), sets `oom_score_adj=-1000`, re-checks liveness after 1 s |
 | `stop` | Takes `run/lock`; SIGTERM, poll up to 20 s, then SIGKILL; refuses to signal a pid whose `/proc/<pid>/cmdline` is not this module's daemon; leaves the `run/stopped` sentinel so the watcher keeps it down |
 | `restart` | stop + start, holding one lock across the pair so a concurrent `stop` cannot be undone |
-| `reload` | `bin/wg-user configtest -c etc/wireproxy.conf`; restart only if it exits 0 |
+| `reload` | `bin/wg-user configtest -c etc/wireproxy.conf`; restart only if it exits 0. While `run/stopped` exists it is a no-op that exits 0: a user `stop` must not be undone by the watcher's up-to-one-interval-old health sample |
 | `status` | pid, the last log line, `transport: <detail> (<state>)`, and `last error:` / `heartbeat: Ns ago` when the state file has them; `run/state` is only trusted when its `pid` matches the live pid |
 | `healthcheck` | one word on stdout — `healthy`, `stopped`, `dead` or `stale` (exit 0/0/1/1) — for the watcher; `stopped` (the sentinel) wins over everything |
 | `log [N]` | `tail -n N log/wg-user.log` (default 50) |

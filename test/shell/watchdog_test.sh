@@ -310,4 +310,32 @@ if kill -0 "$child" 2>/dev/null; then
 fi
 pass "TERM kills the in-flight action"
 
+# ---------- j. TERM ends the watcher during its idle sleep ----------
+# The watcher spends nearly all its time in the interval sleep. A foreground
+# sleep makes the shell defer the trap until the sleep returns, so the watcher
+# stays alive for up to one interval (5 s) — exactly the window uninstall.sh
+# waits before it gives up on the watcher. The sleep runs in the background and
+# is waited for, so the trap fires at once.
+#
+# The shipped default interval is used on purpose (no WGU_RELOAD_INTERVAL):
+# case i covers a TERM during an action, this one covers the 5 s idle sleep.
+
+printf '== j. TERM during the idle sleep exits at once\n'
+reset_case healthy
+sh "$WATCHER" >> "$MOD/log/watcher.log" 2>&1 &
+wpid=$!
+# Let it reach the sleep.
+sleep 1
+_t0=$(date +%s)
+kill -TERM "$wpid" 2>/dev/null || true
+_rc=0
+wait "$wpid" 2>/dev/null || _rc=$?
+_t1=$(date +%s)
+wpid=
+[ "$_rc" -eq 0 ] || fail "idle sleep: the watcher exited $_rc on TERM, want 0:
+$(cat "$MOD/log/watcher.log")"
+[ "$((_t1 - _t0))" -le 2 ] \
+    || fail "idle sleep: the watcher took $((_t1 - _t0))s to exit on TERM, want <= 2 (the default interval is 5s)"
+pass "TERM interrupts the idle sleep"
+
 printf 'PASS: watchdog_test.sh\n'

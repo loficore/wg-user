@@ -141,10 +141,15 @@ on_signal() {
 trap 'on_signal' TERM INT HUP
 
 while :; do
+    # The sleep runs in the background and is waited for, so a TERM reaches
+    # the trap at once: a foreground sleep makes mksh defer the trap for the
+    # whole interval (5 s), which is exactly the window uninstall.sh waits
+    # before it gives up on this watcher.
     # `|| exit 0`: the trap above exits when the TERM arrives anyway, but if
     # the sleep fails for another reason there is nothing left to supervise
     # with, so end cleanly instead of spinning.
-    sleep "$INTERVAL" || exit 0
+    sleep "$INTERVAL" &
+    wait $! || exit 0
 
     # Ask the one question first: the config branch below has to know whether
     # the user asked for the daemon to be down.

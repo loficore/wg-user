@@ -1,7 +1,8 @@
 # wg-user — Architecture & Design
 
-> **Status:** 0.3.0 design (single binary). The approved design document is
-> `docs/superpowers/specs/2026-11-15-wg-single-binary-design.md`.
+> **Status:** 0.3.3 (single binary). The approved design documents are
+> `docs/superpowers/specs/2026-11-15-wg-single-binary-design.md` and
+> `docs/superpowers/specs/2026-12-02-runtime-observability-design.md`.
 
 ## 1. Goal
 
@@ -117,11 +118,11 @@ wstunnel` replaces that socket with an in-process WebSocket connection.
 |---|---|---|
 | Module metadata | `module.prop`, `customize.sh`, `sepolicy.rule` | KSU / Magisk / APatch installation hooks |
 | Autostart | `service.sh` | Invoked at `late_start`; starts the daemon, then the reload watcher |
-| Control CLI | `wg-user` (POSIX sh) | start / stop / restart / reload / status / log / save-config / version |
+| Control CLI | `wg-user` (POSIX sh) | start / stop / restart / reload / status / healthcheck / log / save-config / version |
 | Shared shell lib | `common/util.sh`, `common/abi.sh` | Logging, ABI detection, `select_binary` (each script resolves its own path inline) |
 | Daemon | `bin/wg-user` (~9 MB per arch) | WireGuard + gvisor netstack + SOCKS5/HTTP + the transport, in one process |
 | Config | `etc/wireproxy.conf`, `etc/wireproxy.conf.example` | WG keys, peer, inbounds, `[Transport]` |
-| Hot reload | watcher written by `service.sh` | Checks `etc/wireproxy.conf`'s content signature (cksum); restarts on change |
+| Hot reload | watcher written by `service.sh` | Checks `etc/wireproxy.conf`'s content signature (cksum) and restarts on change; also asks `wg-user healthcheck` and restarts a daemon that stopped answering |
 | WebUI | `webroot/index.html`, `app.js`, `style.css` | Status / control / log / config editor |
 | Build | `Makefile`, `scripts/build.sh` | Cross-compile `wg-user` for 4 architectures |
 
@@ -192,8 +193,18 @@ hierarchy the call is a no-op.
    to end or a keepalive tick → back off → retry. Backoff starts at 500 ms,
    doubles, caps at 30 s, with ±20% jitter. A TLS certificate error is
    **permanent**: no retry, the process logs it and exits 1.
-7. **State poller.** Once a second, `client.State()` is compared with the
-   last written value; `run/state` is rewritten only on a change.
+7. **State poller and heartbeat.** Once a second the daemon takes a
+   snapshot of the transport — `client.State()`, plus `client.LastError()`
+   for the most recent failure (one sanitised line, cleared when the
+   transport closes) — and compares it with the last written snapshot.
+   `run/state` is rewritten at once when the content changed, and
+   otherwise once every 10 s (`heartbeatEvery`), so the heartbeat keeps
+   advancing even when nothing happens. The write path therefore carries
+   two timestamps: `updated` moves only when the content changed,
+   `heartbeat` on every write. A stale `heartbeat` means a frozen daemon,
+   while an old `updated` only means an idle one. `heartbeat=0` is the
+   explicit "unknown" sentinel — a state file written before heartbeats
+   existed — and readers must treat it as unknown, never as an age.
 8. **Shutdown.** After the context ends (or the supervisor fails):
    `Dev.Close()` → stop the supervisor → `client.Close()` → wait for `Run`
    → close the poller → remove `run/state` → exit 0 (or 1 on a transport
@@ -212,11 +223,12 @@ The shell CLI keeps the process boundary thin:
 
 | Subcommand | Behaviour |
 |---|---|
-| `start` | `nohup bin/wg-user run -c etc/wireproxy.conf > log/wg-user.log 2>&1 &`, writes `run/wg-user.pid` (temp + rename), sets `oom_score_adj=-1000`, re-checks liveness after 1 s |
-| `stop` | SIGTERM, poll up to 20 s, then SIGKILL; refuses to signal a pid whose `/proc/<pid>/cmdline` is not this module's daemon |
-| `restart` | stop + start |
+| `start` | Takes `run/lock`, clears `run/stopped`, then `nohup bin/wg-user run -c etc/wireproxy.conf > log/wg-user.log 2>&1 &`; writes `run/wg-user.pid` (temp + rename), sets `oom_score_adj=-1000`, re-checks liveness after 1 s |
+| `stop` | Takes `run/lock`; SIGTERM, poll up to 20 s, then SIGKILL; refuses to signal a pid whose `/proc/<pid>/cmdline` is not this module's daemon; leaves the `run/stopped` sentinel so the watcher keeps it down |
+| `restart` | stop + start, holding one lock across the pair so a concurrent `stop` cannot be undone |
 | `reload` | `bin/wg-user configtest -c etc/wireproxy.conf`; restart only if it exits 0 |
-| `status` | pid + `transport: <detail> (<state>)`; `run/state` is only trusted when its `pid` matches the live pid |
+| `status` | pid, the last log line, `transport: <detail> (<state>)`, and `last error:` / `heartbeat: Ns ago` when the state file has them; `run/state` is only trusted when its `pid` matches the live pid |
+| `healthcheck` | one word on stdout — `healthy`, `stopped`, `dead` or `stale` (exit 0/0/1/1) — for the watcher; `stopped` (the sentinel) wins over everything |
 | `log [N]` | `tail -n N log/wg-user.log` (default 50) |
 | `save-config <path>` | `configtest -c <path>`; only on success copy to `etc/wireproxy.conf` (0600). Does not restart — the reload watcher applies the file within ~5 s |
 | `version` | `version=` from `module.prop` |
@@ -267,14 +279,17 @@ replies, so the Go client accepts them.
 
 `internal/state` owns `run/state`, a `key=value` file the shell CLI and the
 WebUI read. Written atomically (`run/state.tmp` → `chmod 0644` → `rename`),
-removed on clean exit, and rewritten only when the transport state changes:
+removed on clean exit, and rewritten when the transport state changes and at
+least every 10 s so the heartbeat advances:
 
 ```
 pid=1234
 transport=wstunnel
-transport_state=connected
+transport_state=reconnecting
 transport_detail=wss://your-server.example.com:443
+transport_error=wstunnel: dial wss://your-server.example.com:443: i/o timeout
 updated=1763000000
+heartbeat=1763000040
 ```
 
 | Key | Values |
@@ -283,13 +298,25 @@ updated=1763000000
 | `transport` | `off` or `wstunnel` (the `[Transport] Mode`) |
 | `transport_state` | `connected` \| `connecting` \| `reconnecting` \| `closed`; `off` only when `transport=off` |
 | `transport_detail` | free-form, normally the wstunnel URL or `udp`; never contains a newline |
-| `updated` | Unix seconds |
+| `transport_error` | the last transport failure — a dial error, a handshake error, or a lost connection — as one sanitised line; empty while healthy and after the transport closes; never contains a newline |
+| `updated` | Unix seconds of the last content change |
+| `heartbeat` | Unix seconds of the last write; `0` means unknown |
 
-`Write` rejects a `transport_detail` with a newline (it would forge an extra
-key). `Read` ignores unknown keys and lines without `=`, so the format can
-grow. `wg-user status` only trusts the file when `pid` matches the live
-daemon; a file left behind by a crash is ignored, and the daemon removes it
-on a normal exit. The WebUI renders `closed` and `off` as "not enabled".
+`updated` and `heartbeat` answer different questions. `updated` moves only
+when one of the content fields changes, so it says how long the transport
+has been in its current state; `heartbeat` moves on every write, including
+the idle rewrite every 10 s, so it says whether the daemon is still
+running. A frozen daemon stops advancing `heartbeat` while `updated` keeps
+its old value — that gap is what `status` reports and what the watcher
+heals. `heartbeat=0` (also an absent key in a 0.3.2 file, or a non-numeric
+value) is *unknown*, not an age: no reader derives a duration from it.
+
+`Write` rejects a `transport_detail` or `transport_error` with a newline
+(it would forge an extra key). `Read` ignores unknown keys and lines without
+`=`, so the format can grow. `wg-user status` only trusts the file when `pid`
+matches the live daemon; a file left behind by a crash is ignored, and the
+daemon removes it on a normal exit. The WebUI renders `closed` and `off` as
+"not enabled".
 
 ### 7.4 Installer migration
 
@@ -339,10 +366,15 @@ Rules and failure modes:
 A fresh install seeds `etc/wireproxy.conf` from the example (`Mode = off`)
 and never creates a `tunnel.conf`.
 
-## 8. Hot reload design
+## 8. Hot reload and health supervision
 
 wireproxy does not implement SIGHUP-based config reload. `service.sh`
-therefore writes a small watcher (`wg-user-reload`, `run/watcher.pid`) that:
+therefore writes a small watcher (`wg-user-reload`, `run/watcher.pid`) that
+does two jobs: it applies config edits, and it supervises the daemon's
+health. It is no longer a config-only watcher; both jobs run on the same
+tick.
+
+Config edits:
 
 1. Records a content signature (`cksum`) of `etc/wireproxy.conf` on startup.
 2. Every 5 seconds (override with `$WGU_RELOAD_INTERVAL`) compares it. A
@@ -352,6 +384,25 @@ therefore writes a small watcher (`wg-user-reload`, `run/watcher.pid`) that:
 4. `wg-user reload` runs `bin/wg-user configtest`; on failure the running
    daemon is left alone and the error is logged. On success it restarts the
    daemon.
+
+Health supervision:
+
+1. Every tick it asks `wg-user healthcheck`, which answers in one word on
+   stdout: `healthy`, `stopped`, `dead` or `stale`, with exit 0 for the
+   first two and 1 for the last two.
+2. `dead` → `wg-user start`, `stale` → `wg-user restart`. Either acts only
+   after the *same* word has been seen for 10 s of wall-clock time
+   (`$WGU_UNHEALTHY_GRACE`, capped at 600 s): a word change, `healthy`,
+   `stopped` or an unusable answer resets the clock, so neither a slow boot
+   nor a `dead`/`stale` flap is restarted from one sample.
+3. A failed start/restart backs off — 5 s, 10 s, 20 s, 40 s, 60 s by
+   default (`INTERVAL * 2^n`, capped by `$WGU_BACKOFF_MAX`).
+4. `stopped` wins over everything. While `run/stopped` exists, neither
+   healing nor a config edit touches the daemon: a deliberate stop stays
+   stopped until a real `wg-user start` clears the sentinel.
+5. The watcher runs each action in the background and waits for it, so a
+   TERM (from `uninstall.sh` or a human) kills the in-flight action and
+   exits at once instead of waiting for the child.
 
 There is no reload path for `[Transport]` in particular: a transport change
 is an edit to `etc/wireproxy.conf`, and the restart rebuilds the client from
@@ -427,6 +478,8 @@ One pipeline, one toolchain:
 - `make verify` syntax-checks every shell script with its shebang
   interpreter, then runs the CLI and installer suites in `test/shell/`.
 - `make test` = `go vet ./... && go test ./...`.
+- `make test-race` = `go test -race ./...`; the race detector needs cgo, so a
+  C compiler must be installed (CI's runner has gcc).
 - `make interop` starts the pinned official `wstunnel` v11.0.0 server with
   `--restrict-http-upgrade-path-prefix v1 --websocket-mask-frame` and round-trips
   datagrams through it. The binary is scrubbed from `bin/interop/`; the
@@ -468,7 +521,7 @@ the four `bin/<arch>` directories, and the docs. It carries only
 | Config migration writes an `Endpoint` that is the phone's local listener | Med | Migration rewrites `Endpoint` to the old `remote-udp` (default `127.0.0.1:51820`) in wstunnel mode, degrades invalid configs to `off` with a warning, and aborts the install if the rewrite fails |
 | Migration silently lowers TLS security | Med | `insecure` is translated by 0.2.0's prefix rule, not by boolean; an absent key becomes `Insecure = true` with a warning, and the CHANGELOG tells self-signed users how to keep or drop it |
 | Upstream wireproxy API changes | Low | `go.mod` pins v1.1.3; CI compiles and unit-tests every change |
-| Go 1.26 toolchain requirement | Low | `.tool-versions` pins 1.26.5; CI and release use `go-version: 1.26.x` |
+| Go 1.26 toolchain requirement | Low | `.tool-versions` pins 1.26.5 and `.go-version` mirrors it (`make verify` fails on drift); both workflows read `.go-version`, so CI, release and a local build use the same compiler |
 | Reconnect changes the server-side UDP source port | Low | WireGuard re-handshakes; the server roams to the new port; device acceptance step 3 covers it |
 | SOCKS5 UDP needed by some intranet app | Low | Document; recommend fallback to direct or L2TP/SS for UDP |
 | Daemon killed by LMK | Low | `oom_score_adj = -1000` set in `wg-user start` |

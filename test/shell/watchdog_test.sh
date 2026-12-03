@@ -83,6 +83,10 @@ case "${1:-}" in
         esac
         ;;
 esac
+# Record which supervisor marker this invocation saw. The heal action must
+# carry WGU_SUPERVISED=1; the config reload must not (reload has its own
+# run/stopped guard). healthcheck returns above, so this only covers actions.
+printf '%s supervised=%s\n' "${1:-}" "${WGU_SUPERVISED:-unset}" >> "$MOD/run/env"
 printf '%s\n' "$*" >> "$MOD/run/calls"
 # run/fake-slow <seconds>: the action stays in flight for that long, so a TERM
 # can be timed against it. `exec` keeps the pid the watchdog recorded.
@@ -139,6 +143,22 @@ calls() {
     # grep -c prints 0 *and* exits 1 on no match; keep the printed 0.
     _n=$(grep -c -x -- "$1" "$MOD/run/calls" 2>/dev/null) || _n=0
     printf '%s\n' "${_n:-0}"
+}
+
+# wait_until <max-seconds> <command...> — poll up to max-seconds (in 0.1s
+# steps) for the command to succeed. Cases that must observe the watchdog
+# reaching a phase use this instead of guessing a fixed sleep.
+wait_until() {
+    _wu_max=$1
+    shift
+    _wu_i=0
+    _wu_lim=$((_wu_max * 10))
+    while [ "$_wu_i" -lt "$_wu_lim" ]; do
+        "$@" && return 0
+        sleep 0.1
+        _wu_i=$((_wu_i + 1))
+    done
+    return 1
 }
 
 # ---------- a. healthy: the watchdog touches nothing ----------
@@ -245,6 +265,48 @@ grep -F 'next attempt in 2s' "$MOD/log/watcher.log" >/dev/null \
 $(cat "$MOD/log/watcher.log")"
 pass "failures back off"
 
+# ---------- f3. a healthy sample resets the backoff ----------
+
+# Design §4.5: healthy|stopped clears the failure count. Without the reset a
+# manual recovery leaves the count where it was, so the next failure resumes
+# mid-progression (e.g. at 2s) instead of restarting at INTERVAL (1s) — the
+# documented 5 -> 10 -> 20 -> 40 -> 60 only holds from a clean count.
+printf '== f3. a healthy sample resets the backoff\n'
+reset_case dead
+: > "$MOD/run/fake-fail"
+watchdog_start 4
+wait_until 8 grep -F -q 'next attempt in' "$MOD/log/watcher.log" \
+    || fail "backoff reset: no failed start before the heal:
+$(cat "$MOD/log/watcher.log")"
+printf 'healthy\n' > "$MOD/run/fake-health"
+wait_until 5 grep -F -q 'health: healthy' "$MOD/log/watcher.log" \
+    || fail "backoff reset: the watchdog never saw the healthy sample:
+$(cat "$MOD/log/watcher.log")"
+# Everything after this marker is post-recovery: the next failure must log the
+# first step (1s). A surviving failure count would log 2s instead.
+printf '@@ after healthy @@\n' >> "$MOD/log/watcher.log"
+before=$(grep -c 'next attempt in' "$MOD/log/watcher.log" 2>/dev/null) || before=0
+printf 'dead\n' > "$MOD/run/fake-health"
+_i=0
+while [ "$_i" -lt 80 ]; do
+    after=$(grep -c 'next attempt in' "$MOD/log/watcher.log" 2>/dev/null) || after=0
+    [ "$after" -gt "$before" ] && break
+    sleep 0.1
+    _i=$((_i + 1))
+done
+watchdog_stop
+[ "$after" -gt "$before" ] || fail "backoff reset: no failed start after the heal:
+$(cat "$MOD/log/watcher.log")"
+tail=$(sed -n '/@@ after healthy @@/,$p' "$MOD/log/watcher.log")
+printf '%s\n' "$tail" | grep -F 'next attempt in 1s' >/dev/null \
+    || fail "backoff reset: the post-heal failure did not restart at 1s:
+$tail"
+if printf '%s\n' "$tail" | grep -F 'next attempt in 2s' >/dev/null; then
+    fail "backoff reset: the failure count survived a healthy sample:
+$tail"
+fi
+pass "a healthy sample resets the backoff"
+
 # ---------- g. a sustained word acts once, not on every tick ----------
 
 # Once the grace expires and the action has run, the clock starts again: three
@@ -337,5 +399,55 @@ $(cat "$MOD/log/watcher.log")"
 [ "$((_t1 - _t0))" -le 2 ] \
     || fail "idle sleep: the watcher took $((_t1 - _t0))s to exit on TERM, want <= 2 (the default interval is 5s)"
 pass "TERM interrupts the idle sleep"
+
+# ---------- k. a healed action is marked supervised ----------
+
+# G1. The watcher's own start/restart runs with WGU_SUPERVISED=1, which is how
+# cmd_start/cmd_restart tell it from a human: under the marker they refuse to
+# clear run/stopped. The stub records the marker it saw.
+printf '== k. a healed action carries WGU_SUPERVISED=1\n'
+reset_case dead
+watchdog_start
+sleep 2.5
+watchdog_stop
+grep -F 'start supervised=1' "$MOD/run/env" >/dev/null \
+    || fail "healed start was not marked supervised:
+$(cat "$MOD/run/env" 2>/dev/null)"
+pass "a healed action is marked supervised"
+
+# ---------- k2. a config reload is not marked supervised ----------
+
+# `reload` already checks run/stopped itself (cli_test case h3), so the watcher
+# does not mark that call. This pins the choice: if a future edit starts
+# marking the reload too, this case says so and the F7 guard can be revisited.
+printf '== k2. a config reload is not marked supervised\n'
+reset_case healthy
+watchdog_start
+sleep 2
+printf '\n# edited\n' >> "$MOD/etc/wireproxy.conf"
+sleep 2.5
+watchdog_stop
+grep -F 'reload supervised=unset' "$MOD/run/env" >/dev/null \
+    || fail "config reload carried WGU_SUPERVISED:
+$(cat "$MOD/run/env" 2>/dev/null)"
+pass "a config reload is not marked supervised"
+
+# ---------- l. an empty answer warns exactly once ----------
+
+# G3. `last` starts at a word no healthcheck can return, so an answer that is
+# empty from the first tick warns once. Starting `last` at "" would make the
+# first empty answer look unchanged and warn never, leaving the log with only
+# the banner. No action may be taken for an unusable word.
+printf '== l. an empty healthcheck warns exactly once\n'
+reset_case ''
+watchdog_start
+sleep 4
+watchdog_stop
+n=$(grep -c 'no usable answer' "$MOD/log/watcher.log" 2>/dev/null) || n=0
+[ "$n" -eq 1 ] || fail "empty healthcheck: $n 'no usable answer' warnings, want exactly 1:
+$(cat "$MOD/log/watcher.log")"
+[ ! -f "$MOD/run/calls" ] || fail "empty healthcheck: the watchdog acted:
+$(cat "$MOD/run/calls")"
+pass "an empty answer warns once and is not acted on"
 
 printf 'PASS: watchdog_test.sh\n'

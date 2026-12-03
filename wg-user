@@ -28,6 +28,13 @@ STATEFILE="$ROOT/run/state"
 # The stop sentinel. While it exists the daemon is down because the user
 # asked it to be, which is not ill health. `healthcheck` only reads it; the
 # stop/start lifecycle owns it so the watchdog never resurrects a stop.
+#
+# The watchdog marks its own heal calls with WGU_SUPERVISED=1 (an internal
+# marker, set by common/watchdog.sh — never a user-facing knob). A supervised
+# start/restart refuses to clear the sentinel: the watcher's health sample is
+# up to one interval old, so a `stop` that lands after the sample must win.
+# A start run by a human or by service.sh leaves the marker unset and clears
+# the sentinel as before.
 STOPPEDFILE="$ROOT/run/stopped"
 # The start/stop lock. The watchdog (common/watchdog.sh) calls start/restart
 # in the background, so a manual start can now race an unattended one; two
@@ -474,6 +481,17 @@ cmd_start() {
     # a start that cannot get the lock must not clear the stop sentinel.
     lock_acquire || return 1
 
+    # The watchdog's own start must never undo a deliberate stop: it sampled
+    # the health before the user stopped the daemon, and that sample is up to
+    # one interval old. The marker tells a supervised call from a human one.
+    # Returning 0 (not an error) is deliberate: the watcher must not log a
+    # failure for a stop the user asked for.
+    if [ "${WGU_SUPERVISED:-0}" = 1 ] && [ -f "$STOPPEDFILE" ]; then
+        log_info "not starting: the user stopped the daemon"
+        lock_release
+        return 0
+    fi
+
     if pid=$(running_pid); then
         # The user asked for the daemon to be up; a sentinel next to a live
         # daemon would make healthcheck report a stop that is not happening.
@@ -580,6 +598,14 @@ cmd_restart() {
     # back after a deliberate stop. cmd_stop/cmd_start acquire and release one
     # level each, so the nested calls never mkdir and never deadlock.
     lock_acquire || return 1
+    # Same rule as cmd_start, checked before the stop half: a supervised
+    # restart of a daemon the user stopped would stop nothing and then bring
+    # it back, erasing the sentinel. Refuse both halves and return 0.
+    if [ "${WGU_SUPERVISED:-0}" = 1 ] && [ -f "$STOPPEDFILE" ]; then
+        log_info "not starting: the user stopped the daemon"
+        lock_release
+        return 0
+    fi
     cmd_stop
     # Test hook: cli_test.sh uses it to attempt a concurrent stop while this
     # process holds the lock across the pair. Nothing in the shipped module

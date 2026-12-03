@@ -88,7 +88,12 @@ fi
 # R8's memory (wall clock, not a tick count): the epoch second at which the
 # current unhealthy word was first seen. A word change, `healthy`, `stopped`
 # or an unusable answer clears it, so only a sustained same-word problem acts.
-last=""
+#
+# `last` starts at a word no healthcheck can return, so an answer that is
+# empty from the very first tick still warns once: the warning below fires
+# only when the word changes, and an empty first answer would otherwise look
+# like "no change".
+last="(none)"
 first_word=""
 first_at=0
 
@@ -99,17 +104,34 @@ next_try=0
 
 log_info "reload-watcher started (interval ${INTERVAL}s, grace ${GRACE}s); watching $CONF (cksum)"
 
-# run_child <command...> — run one CLI action in the background and wait for
-# it. Backgrounding is what makes the TERM trap below able to interrupt the
-# wait; a foreground child would defer the signal for its whole lifetime.
+# _wait_child <pid> — wait for a background action, keeping its pid in
+# child_pid while it runs so the TERM trap can kill it. A background child is
+# what makes the TERM trap able to interrupt the wait.
 child_pid=""
-run_child() {
-    "$@" >/dev/null 2>&1 &
-    child_pid=$!
+_wait_child() {
+    child_pid=$1
     _crc=0
     wait "$child_pid" || _crc=$?
     child_pid=""
     return "$_crc"
+}
+
+# run_child <command...> — run one CLI action in the background and wait for
+# it. Backgrounding, not a foreground child, is what lets a signal interrupt
+# the wait instead of being deferred for the child's whole lifetime.
+run_child() {
+    "$@" >/dev/null 2>&1 &
+    _wait_child "$!"
+}
+
+# run_supervised <command...> — run_child with WGU_SUPERVISED=1 in the child's
+# environment. Only the heal action carries the marker (cmd_start/cmd_restart
+# refuse to clear run/stopped when they see it). The config path calls
+# run_child without it: `reload` has the same sentinel guard itself, so the
+# marker would add nothing there.
+run_supervised() {
+    WGU_SUPERVISED=1 "$@" >/dev/null 2>&1 &
+    _wait_child "$!"
 }
 
 # on_signal — a TERM from uninstall.sh (or a human) is a normal way to end: kill
@@ -159,6 +181,12 @@ while :; do
         healthy|stopped)
             first_word=""
             first_at=0
+            # Design §4.5: a healthy (or deliberately stopped) sample clears
+            # the failure count too, so a manual recovery restores the full
+            # 5 -> 10 -> 20 -> 40 -> 60 progression instead of resuming
+            # partway through it.
+            fails=0
+            next_try=0
             ;;
     esac
 
@@ -244,7 +272,10 @@ while :; do
         what="restarting wg-user"
     fi
     log_warn "health $health for ${elapsed}s; $what"
-    if run_child "$ROOT/wg-user" "$action"; then
+    # WGU_SUPERVISED=1 marks this call as the watcher's own: cmd_start and
+    # cmd_restart refuse to clear run/stopped when they see it, so a stop that
+    # landed after our health sample still wins (G1).
+    if run_supervised "$ROOT/wg-user" "$action"; then
         fails=0
         next_try=0
     else

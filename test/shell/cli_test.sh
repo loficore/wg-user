@@ -57,6 +57,13 @@ cli() {
     ( cd "$MOD" && sh wg-user "$@" 2>&1 )
 }
 
+# cli_supervised <args...> — cli with WGU_SUPERVISED=1, the internal marker
+# common/watchdog.sh puts on its heal calls. A supervised start/restart must
+# not undo a deliberate stop.
+cli_supervised() {
+    ( cd "$MOD" && WGU_SUPERVISED=1 sh wg-user "$@" 2>&1 )
+}
+
 # cli_out <args...> — run wg-user and capture stdout only. healthcheck's
 # stdout is a single word a watchdog parses, so a case that merged the stderr
 # log lines into it could not assert the word at all.
@@ -638,6 +645,74 @@ out=$(cli start) || rc=$?
 $out"
 [ -f "$MOD/run/stopped" ] || fail "a failed start erased run/stopped"
 chmod 0755 "$MOD/bin/wg-user"
+
+# ---------- h2b. a supervised start does not undo a deliberate stop ----------
+
+# G1. The watchdog samples the health, then calls `start`; a `stop` the user
+# runs in between writes run/stopped, and the supervised start would erase it
+# and bring the daemon back. The watcher marks its own call with
+# WGU_SUPERVISED=1 and cmd_start must then refuse: exit 0 (the watcher must
+# not log a failure), no daemon, sentinel intact, lock released.
+#
+# A human or service.sh start leaves the marker unset — case h above proves it
+# still clears the sentinel and starts the daemon.
+
+printf '== h2b. a supervised start does not undo a deliberate stop\n'
+[ -f "$MOD/run/stopped" ] || fail "supervised start: run/stopped is missing before the case"
+[ ! -e "$MOD/run/wg-user.pid" ] || fail "supervised start: a pidfile exists before the case"
+runs_before=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_before=0
+rc=0
+out=$(cli_supervised start) || rc=$?
+[ "$rc" -eq 0 ] || fail "supervised start: exit $rc, want 0
+$out"
+[ ! -e "$MOD/run/wg-user.pid" ] || fail "supervised start launched the daemon"
+[ -f "$MOD/run/stopped" ] || fail "supervised start removed run/stopped"
+[ ! -e "$MOD/run/lock" ] || fail "supervised start left run/lock behind (the lock must be released)"
+runs_after=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_after=0
+[ "$runs_after" = "$runs_before" ] \
+    || fail "supervised start ran the daemon binary ($runs_before -> $runs_after run calls):
+$out"
+must_contain 'not starting: the user stopped the daemon' "$out"
+
+# ---------- h2c. a supervised restart does not undo a deliberate stop ----------
+
+# A restart is stop+start, so it must refuse before the stop half as well.
+# The fixture is the contradictory state that pins the order: the daemon is
+# running *and* the sentinel says the user stopped it. The refusal comes
+# before anything else, so the running daemon must not be signalled, the
+# sentinel must survive, and nothing may be started.
+
+printf '== h2c. a supervised restart does not undo a deliberate stop\n'
+rm -f "$MOD/run/stopped"
+rc=0
+out=$(cli start) || rc=$?
+[ "$rc" -eq 0 ] || fail "supervised restart: the fixture start failed: exit $rc
+$out"
+daemon_pid=$(cat "$MOD/run/wg-user.pid")
+kill -0 "$daemon_pid" 2>/dev/null || fail "supervised restart: the fixture daemon is not alive"
+: > "$MOD/run/stopped"
+runs_before=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_before=0
+rc=0
+out=$(cli_supervised restart) || rc=$?
+[ "$rc" -eq 0 ] || fail "supervised restart: exit $rc, want 0
+$out"
+kill -0 "$daemon_pid" 2>/dev/null \
+    || fail "supervised restart stopped the running daemon (the refusal must come before the stop)"
+[ -f "$MOD/run/stopped" ] || fail "supervised restart removed run/stopped"
+[ ! -e "$MOD/run/lock" ] || fail "supervised restart left run/lock behind (the lock must be released)"
+runs_after=$(grep -c '^run' "$MOD/run/stub-calls" 2>/dev/null) || runs_after=0
+[ "$runs_after" = "$runs_before" ] \
+    || fail "supervised restart ran the daemon binary ($runs_before -> $runs_after run calls):
+$out"
+must_contain 'not starting: the user stopped the daemon' "$out"
+must_not_contain 'stopping wg-user' "$out"
+# The fixture daemon must go, and the sentinel must be back, so the next case
+# (h3) starts from the state it expects.
+rc=0
+out=$(cli stop) || rc=$?
+[ "$rc" -eq 0 ] || fail "supervised restart: the fixture stop failed: exit $rc
+$out"
+[ -f "$MOD/run/stopped" ] || fail "the fixture stop did not write run/stopped"
 
 # ---------- h3. reload while stopped is a no-op ----------
 # A user `stop` writes run/stopped; the watcher's health sample can be up to one

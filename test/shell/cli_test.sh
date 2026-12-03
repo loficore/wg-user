@@ -823,6 +823,14 @@ kill -0 "$daemon_pid" 2>/dev/null || fail "start (pid-less lock): pid $daemon_pi
 # The other half: a *fresh* pid-less lock belongs to a writer that has not yet
 # written its pid, so it must be honoured. The waiter spends its 5 s budget and
 # errors; stealing it here would be how two starts run at once.
+#
+# "Fresh" must not depend on the wall clock. With the lock's mtime set to now,
+# the waiter's own 5 s budget (and any scheduling delay on a loaded CPU) can
+# push the lock past LOCK_STALE (10 s) before the age is read, and then the
+# age rule legitimately steals it -- the product is right, the premise is not.
+# A future mtime is the deterministic form of "fresh": lock_age clamps a
+# negative age to 0, so this lock stays fresh for as long as the test runs,
+# whatever the schedule does.
 printf '== k2. a fresh pid-less lock is honoured\n'
 rc=0
 out=$(cli stop) || rc=$?
@@ -830,6 +838,11 @@ out=$(cli stop) || rc=$?
 $out"
 rm -rf "$MOD/run/lock"
 mkdir -p "$MOD/run/lock"
+touch -t 209912312359 "$MOD/run/lock"
+_mt=$(stat -c %Y "$MOD/run/lock" 2>/dev/null) || _mt=0
+_now=$(date +%s) || _now=0
+[ "$_mt" -gt "$_now" ] \
+    || fail "test fixture: the lock's mtime ($_mt) is not in the future ($_now), so the lock is not fresh"
 rc=0
 out=$(cli start) || rc=$?
 [ "$rc" -ne 0 ] || fail "start (fresh pid-less lock) exited 0, want non-zero

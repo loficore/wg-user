@@ -524,7 +524,25 @@ cmd_start() {
     pid=$!
     # temp + rename, like internal/state: the WebUI polls status every 5s and
     # must never read a half-written pidfile.
-    printf '%s\n' "$pid" > "$PIDFILE.tmp" && mv -f "$PIDFILE.tmp" "$PIDFILE"
+    #
+    # The temp name is per-process. A shared "$PIDFILE.tmp" let two starts that
+    # overlapped in this window consume each other's file: one `mv` moved the
+    # file the other had just written, so the loser's `mv` failed with
+    # "cannot stat" after its daemon was already spawned. The lock is supposed
+    # to make the overlap impossible, but a stale lock can be stolen, so the
+    # file name must not depend on the lock having held. `$$` is this `sh
+    # wg-user` process (cmd_start runs at top level, never in a subshell), so
+    # two concurrent starts have different values.
+    _pidtmp="$PIDFILE.$$.tmp"
+    if ! { printf '%s\n' "$pid" > "$_pidtmp" && mv -f "$_pidtmp" "$PIDFILE"; }; then
+        rm -f "$_pidtmp"
+        log_err "cannot record the daemon pid in $PIDFILE"
+        # Without the pidfile nothing can find this daemon again, so do not
+        # leave it running untracked.
+        kill "$pid" 2>/dev/null || true
+        lock_release
+        return 1
+    fi
 
     if [ -e "/proc/$pid/oom_score_adj" ]; then
         echo -1000 > "/proc/$pid/oom_score_adj" 2>/dev/null \

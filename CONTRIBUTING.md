@@ -13,7 +13,7 @@ anyone who downloaded it; it cannot be honestly retracted, only superseded.
 
 Tag only when **all** of these are true:
 
-- local `make test`, `make verify` and `pnpm run check` pass;
+- local `make test`, `make test-race`, `make verify` and `pnpm run check` pass;
 - the pull request's three required CI jobs are green;
 - if the change can affect the running device (transport, config parsing, the
   daemon, the installer), a smoke test on a real phone has passed:
@@ -73,9 +73,9 @@ Copy this into the pull request that prepares the release.
       it, in `README.md`.
 - [ ] `webroot/` rebuilt (`make webui`) and committed if the WebUI changed; CI
       fails on a stale bundle.
-- [ ] Local: `make test`, `make verify`, `pnpm run check` (in `webui/`), then
-      `make clean && make package`; the archive check lists all required
-      entries.
+- [ ] Local: `make test`, `make test-race`, `make verify`, `pnpm run check`
+      (in `webui/`), then `make clean && make package`; the archive check lists
+      all required entries.
 - [ ] Pull request opened; all three required checks green.
 - [ ] Device smoke test, if the change can affect the device (see rule 1).
 - [ ] Merged; local tree synced to the merge commit.
@@ -91,7 +91,7 @@ Copy this into the pull request that prepares the release.
 |---|---|
 | `Shell + packaging checks` | `make verify`; no real config (`etc/wireproxy.conf` / `etc/tunnel.conf*`) is tracked; `module.prop` and `webui/package.json` versions agree |
 | `WebUI (tsc + build + smoke test)` | `pnpm install --frozen-lockfile` → `tsc --noEmit` → esbuild → headless smoke test; fails if `webroot/` is stale |
-| `wireproxy (4 arches)` | `go vet` + `go test`, the wstunnel v11.0.0 interop gate (binary pinned by sha256), then cross-compiles all four arches |
+| `wireproxy (4 arches)` | `go vet` + `go test`, `make test-race` (`go test -race ./...`), the wstunnel v11.0.0 interop gate (binary pinned by sha256), then cross-compiles all four arches; the Go toolchain is read from `.go-version` (1.26.5) |
 
 The job **display names** above are the contexts branch protection matches on.
 Renaming a job silently drops it from the required set, so a rename has to

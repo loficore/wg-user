@@ -101,10 +101,11 @@ not on `PATH`):
 | Subcommand | What it does |
 |---|---|
 | `start` | Start the daemon in the background (`run/wg-user.pid`, log to `log/wg-user.log`). No-op if already running. |
-| `stop` | SIGTERM, wait up to 20 s, then SIGKILL. |
+| `stop` | SIGTERM, wait up to 20 s, then SIGKILL. Leaves a stop sentinel (`run/stopped`) so the watcher does not bring the daemon back up on its own. |
 | `restart` | Stop + start. |
 | `reload` | `wg-user configtest` on `etc/wireproxy.conf`; restart only if it passes. |
-| `status` | Print pid, the last log line, and the transport line from `run/state`; exit 1 when stopped. |
+| `status` | Print pid, the last log line, the transport line from `run/state`, the last transport error and the heartbeat age; exit 1 when stopped. |
+| `healthcheck` | One word for the watchdog: `healthy`, `stopped`, `dead` or `stale` (exit 0/0/1/1). |
 | `log [N]` | Tail N lines of `log/wg-user.log` (default 50). |
 | `save-config <path>` | Validate `<path>` with `configtest`, then copy it to `etc/wireproxy.conf` (0600). Restart happens via the reload watcher (within ~5 s), not here; an invalid file is rejected and the live config is left untouched. |
 | `version` | Print the module version from `module.prop`. |
@@ -112,18 +113,23 @@ not on `PATH`):
 The binary itself has three subcommands: `run` (the default), `configtest`
 and `version`. `wg-user tunnel ...` no longer exists.
 
-The daemon writes `run/state` on every transport change:
+The daemon writes `run/state` on every transport change, and at least
+every 10 s so that a heartbeat keeps advancing:
 
 ```
 pid=1234
 transport=wstunnel
-transport_state=connected
+transport_state=reconnecting
 transport_detail=wss://your-server.example.com:443
+transport_error=wstunnel: dial wss://your-server.example.com:443: i/o timeout
 updated=1763000000
+heartbeat=1763000040
 ```
 
 `transport_state` is one of `connected`, `connecting`, `reconnecting`,
-`closed`; with `Mode = off` it is `off`.
+`closed`; with `Mode = off` it is `off`. `transport_error` is the last
+transport failure (empty while healthy) and `heartbeat` is the last write;
+`heartbeat=0` means *unknown*, not an age.
 
 ## WebUI
 
@@ -141,15 +147,18 @@ make webui       # rebuild the WebUI (pnpm + tsc + esbuild + tailwind)
 make package     # build + webui + zip for distribution
 make package-only  # re-zip without the cross-compiles
 make test        # go vet + go test
+make test-race   # go test -race ./... (needs a C compiler)
 make interop     # protocol test against the real wstunnel v11.0.0 server
 make verify      # shell syntax + CLI/install tests
 ```
 
 Requires:
 
-- **Go 1.26.x** (`.tool-versions` pins 1.26.5; `go.mod` declares
-  `go 1.26.0`). That is the only compiler: the transport client is Go
-  source in this repository, and nothing is built but `wg-user`.
+- **Go 1.26.x** (`.tool-versions` pins 1.26.5 for developer machines, and
+  `.go-version` — what CI and the release workflow read — carries the same
+  value; `go.mod` declares `go 1.26.0`). That is the only compiler: the
+  transport client is Go source in this repository, and nothing is built but
+  `wg-user`.
 - Node 26+ (pinned in `.tool-versions`) and pnpm 11+ (pinned in
   `webui/package.json`'s `packageManager`) for `make webui`.
 - `zip` (or the build falls back to `tar.gz`).
@@ -171,9 +180,9 @@ Pull requests run `.github/workflows/ci.yml`:
 
 | Job | What it checks |
 |---|---|
-| `scripts` | `make verify`; no real config (`etc/wireproxy.conf` / `etc/tunnel.conf*`) is tracked; `module.prop` and `webui/package.json` versions agree |
-| `webui` | `pnpm install --frozen-lockfile` → `tsc --noEmit` → esbuild → headless smoke test, then fails if `webroot/` is stale |
-| `build-go` | `go vet` + `go test`, the wstunnel v11.0.0 interop gate (binary pinned by sha256), then cross-compiles all four arches |
+| `Shell + packaging checks` | `make verify`; no real config (`etc/wireproxy.conf` / `etc/tunnel.conf*`) is tracked; `module.prop` and `webui/package.json` versions agree |
+| `WebUI (tsc + build + smoke test)` | `pnpm install --frozen-lockfile` → `tsc --noEmit` → esbuild → headless smoke test, then fails if `webroot/` is stale |
+| `wireproxy (4 arches)` | `go vet` + `go test` + `make test-race` (`go test -race ./...`), the wstunnel v11.0.0 interop gate (binary pinned by sha256), then cross-compiles all four arches — all on the Go toolchain pinned in `.go-version` (1.26.5) |
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which cross-compiles
 the four binaries, builds the WebUI, zips the module and publishes

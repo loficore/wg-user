@@ -107,9 +107,10 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          # Pinned to the 1.26 series (.tool-versions says 1.26.5). Not
-          # `stable`: that would drift to a new major without a review.
-          go-version: '1.26.x'
+          # Read from .go-version, which `make verify` keeps equal to the
+          # golang line in .tool-versions. Not `stable`: that would drift to
+          # a new major without a review.
+          go-version-file: .go-version
 
       - uses: actions/cache@v6
         with:
@@ -121,6 +122,11 @@ jobs:
 
       - name: go vet + go test
         run: make test
+
+      - name: go test -race
+        # Its own step so a race is reported as a race, not as a red unit test.
+        # -race needs cgo; gcc is preinstalled on ubuntu-latest.
+        run: make test-race
 
       - name: Fetch the pinned wstunnel v11 interop server
         run: |

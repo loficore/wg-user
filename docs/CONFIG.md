@@ -241,17 +241,26 @@ transport from the new file on restart.
 
 You can trigger reload manually: `wg-user reload`.
 
-`$WGU_RELOAD_INTERVAL` (env var) overrides the 5-second poll interval.
+The watcher also supervises the daemon, on every tick: it asks
+`wg-user healthcheck`, starts a `dead` daemon and restarts a `stale` one
+(alive, but its heartbeat stopped advancing). It acts only after the same
+answer has persisted for 10 s, never while `run/stopped` exists, and backs
+off after a failed attempt (up to 60 s).
+
+`$WGU_RELOAD_INTERVAL` (env var) overrides the 5-second poll interval;
+`$WGU_UNHEALTHY_GRACE` and `$WGU_BACKOFF_MAX` override the grace and the
+backoff ceiling.
 
 ## Subcommands
 
 | Subcommand | What it does |
 |---|---|
-| `wg-user start` | Start the daemon. No-op if already running. |
-| `wg-user stop` | SIGTERM, wait up to 20 s, then SIGKILL. |
+| `wg-user start` | Start the daemon. No-op if already running. Takes the `run/lock` start lock, so a manual start cannot race the watcher's, and clears the `run/stopped` sentinel. |
+| `wg-user stop` | SIGTERM, wait up to 20 s, then SIGKILL. Leaves the `run/stopped` sentinel behind, so a deliberate stop stays stopped. |
 | `wg-user restart` | Stop + start. |
 | `wg-user reload` | Configtest + restart (only if configtest passes). |
-| `wg-user status` | Print pid, last log line, and the transport line from `run/state`. Exit 1 when stopped. |
+| `wg-user status` | Print pid, last log line, the transport line from `run/state`, and — when the state file has them — `last error:` (the last transport failure) and `heartbeat: Ns ago` (the daemon's heartbeat age). Exit 1 when stopped. |
+| `wg-user healthcheck` | One word for the watcher: `healthy`, `stopped`, `dead` or `stale` (exit 0/0/1/1). `stopped` means the daemon was stopped on purpose; `stale` means it is alive but no longer ticking. |
 | `wg-user log [N]` | Tail N lines of `log/wg-user.log` (default 50). |
 | `wg-user save-config <path>` | Validate `<path>` with `configtest`, then copy it to `etc/wireproxy.conf` (0600). The reload watcher applies it within ~5 s; `save-config` does not restart the daemon itself. A file that fails `configtest` is rejected and the live config is kept. |
 | `wg-user version` | Print the module version. |
@@ -267,19 +276,31 @@ subcommand), `configtest [-c FILE]`, and `version`. Exit codes: `0` OK,
 - `log/watcher.log` — the reload watcher.
 - `run/wg-user.pid` — the daemon's pid.
 - `run/watcher.pid` — the watcher's pid.
+- `run/stopped` — the stop sentinel: it exists while the user asked for the
+  daemon to be down. `healthcheck` answers `stopped`, and the watcher neither
+  heals nor reloads the daemon until a real `wg-user start` clears it.
+- `run/lock` — the start/stop lock: a directory that names the process
+  generation (pid, boot id, start time) holding it, so a manual start cannot
+  race the watcher's and two daemons cannot fight over the same port.
 - `run/state` — transport snapshot, read by `wg-user status` and the WebUI:
 
   ```
   pid=1234
   transport=wstunnel
-  transport_state=connected
+  transport_state=reconnecting
   transport_detail=wss://your-server.example.com:443
+  transport_error=wstunnel: dial wss://your-server.example.com:443: i/o timeout
   updated=1763000000
+  heartbeat=1763000040
   ```
 
   `transport` is `off` or `wstunnel`; `transport_state` is `connected`,
   `connecting`, `reconnecting` or `closed`, and `off` when the transport is
-  disabled. The daemon removes the file on a clean exit.
+  disabled. `transport_error` is the last transport failure — a dial error, a
+  handshake error or a lost connection — and is empty while the connection is
+  healthy. `updated` is the last content change, `heartbeat` the last write
+  (so it keeps advancing while the daemon is idle); `heartbeat=0` means
+  *unknown*, not an age. The daemon removes the file on a clean exit.
 
 ## Tuning
 

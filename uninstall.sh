@@ -56,11 +56,49 @@ watcher_is_ours() {
 # /proc/<pid>/cmdline (argv[0]/argv[1]) is our watcher script. A stale pid, a
 # stranger and an unreadable cmdline are all left alone — and the pidfile is
 # removed below regardless. Nothing here may fail the uninstall.
+_watched=""
 if [ -n "$MODDIR" ] && [ -f "$MODDIR/run/watcher.pid" ]; then
     _wpid=$(cat "$MODDIR/run/watcher.pid" 2>/dev/null) || _wpid=""
     if [ -n "$_wpid" ] && kill -0 "$_wpid" 2>/dev/null && watcher_is_ours "$_wpid"; then
         kill -TERM "$_wpid" 2>/dev/null || true
+        _watched=1
         trace "stopped the reload watcher (pid $_wpid)"
+    fi
+fi
+
+# The watcher now kills its in-flight child on TERM, but it still has to be
+# reaped before `wg-user stop` runs: a watcher that outlives the stop could
+# finish a `start` afterwards and clear the sentinel stop just wrote. Wait for
+# its pidfile to disappear (the watcher removes it on exit) or for the process
+# to die, bounded at 5 s so a wedged watcher cannot hang the uninstall. The
+# `rm -f` below is the belt-and-braces cleanup for an older watcher that leaves
+# its pidfile behind.
+if [ -n "$_watched" ]; then
+    _i=0
+    while [ "$_i" -lt 50 ] && [ -f "$MODDIR/run/watcher.pid" ]; do
+        kill -0 "$_wpid" 2>/dev/null || break
+        sleep 0.1
+        _i=$((_i + 1))
+    done
+    # A watcher that deferred the TERM (a wedged process, or a shell that runs
+    # the trap only after its current child) must not stay alive across
+    # `wg-user stop`: it could finish a start afterwards and clear the sentinel
+    # the stop writes. Escalate once, then wait briefly for the kernel to reap
+    # it. SIGKILL cannot corrupt the module: its child is killed by the watcher
+    # trap or by the stop below.
+    #
+    # The pid was proven ours up to 5 s ago, and a lot can happen to it in
+    # 5 s: the receipt of the TERM may have made it exec another program (the
+    # trap runs after the current child), or the pid may have been recycled.
+    # Re-prove it immediately before the KILL; if it is no longer the watcher,
+    # leave it alone and let the normal path continue.
+    if kill -0 "$_wpid" 2>/dev/null && watcher_is_ours "$_wpid"; then
+        kill -KILL "$_wpid" 2>/dev/null || true
+        _i=0
+        while [ "$_i" -lt 20 ] && kill -0 "$_wpid" 2>/dev/null; do
+            sleep 0.1
+            _i=$((_i + 1))
+        done
     fi
 fi
 

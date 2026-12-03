@@ -21,6 +21,8 @@ export const zh: Catalogue = {
     'transport.reconnecting': '重连中',
     'transport.off': '未启用',
     'transport.unknown': '未知',
+    'transport.lastError': '最近错误：{msg}',
+    'transport.stale': '{secs}s 无心跳，进程可能已被冻结',
 
     'config.title': '配置',
     'config.path': '（etc/wireproxy.conf）',

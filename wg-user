@@ -10,6 +10,7 @@
 #   restart                — stop + start
 #   reload                 — configtest; on success, stop+start
 #   status                 — running state + transport line from run/state
+#   healthcheck            — healthy|stopped|dead|stale (exit 0/0/1/1)
 #   log [N]                — tail N lines (default 50) of log/wg-user.log
 #   save-config <path>     — configtest it, copy to wireproxy.conf; the
 #                            reload watcher restarts the daemon within ~5s
@@ -24,6 +25,41 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 PIDFILE="$ROOT/run/wg-user.pid"
 STATEFILE="$ROOT/run/state"
+# The stop sentinel. While it exists the daemon is down because the user
+# asked it to be, which is not ill health. `healthcheck` only reads it; the
+# stop/start lifecycle owns it so the watchdog never resurrects a stop.
+#
+# The watchdog marks its own heal calls with WGU_SUPERVISED=1 (an internal
+# marker, set by common/watchdog.sh — never a user-facing knob). A supervised
+# start/restart refuses to clear the sentinel: the watcher's health sample is
+# up to one interval old, so a `stop` that lands after the sample must win.
+# A start run by a human or by service.sh leaves the marker unset and clears
+# the sentinel as before.
+STOPPEDFILE="$ROOT/run/stopped"
+# The start/stop lock. The watchdog (common/watchdog.sh) calls start/restart
+# in the background, so a manual start can now race an unattended one; two
+# concurrent starts would launch two daemons that fight over the same port.
+# `mkdir` is atomic on every filesystem we run on and toybox guarantees it,
+# unlike flock(1).
+#
+# A lock is live only when it names the same process *generation* that is still
+# running (ruling R9):
+#   * $LOCK/pid is alive,
+#   * $LOCK/boot equals /proc/sys/kernel/random/boot_id when both are readable
+#     (a lock from before a reboot, whose pid was recycled, is stale), and
+#   * $LOCK/start equals field 22 (starttime) of /proc/<pid>/stat.
+# The cmdline is not consulted: a live process that merely carries "wg-user" in
+# its argv (the daemon, the watcher, `sh -c '… wg-user …'`) is a different
+# generation and must not wedge the module. The three files are written in that
+# order with pid last — the commit point — so a lock with a pid has a complete
+# identity; a lock with no usable pid (the mkdir -> write window, or a crash
+# inside it) is stale once the lock directory is older than LOCK_STALE seconds.
+LOCK="$ROOT/run/lock"
+LOCK_TRIES=50       # 50 * 0.1 s = 5 s of waiting before giving up
+LOCK_POLL=0.1
+LOCK_STALE=10       # seconds before a partial/pid-less lock may be stolen
+LOCK_DEPTH=0        # re-entrant acquisitions held by this process
+BOOTID=/proc/sys/kernel/random/boot_id
 LOG="$ROOT/log/wg-user.log"
 CONF="$ROOT/etc/wireproxy.conf"
 BIN="$ROOT/bin/wg-user"
@@ -42,6 +78,72 @@ STOP_POLLS=$((STOP_TIMEOUT * 2))
 state_value() {
     [ -f "$STATEFILE" ] || return 0
     sed -n "s/^$1=//p" "$STATEFILE" | head -n 1
+}
+
+# decimal <value> — echo <value> with its leading zeros stripped, or nothing
+# when it is not a plain decimal number. Every value that reaches `$(( ))`
+# goes through here first: mksh reads a leading zero as an octal prefix and
+# aborts the whole script on "08"/"09", and run/state is writable by anything.
+# The length cap keeps a corrupt value from overflowing the arithmetic.
+decimal() {
+    _dec=$1
+    case "$_dec" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    while [ "${_dec#0}" != "$_dec" ]; do
+        _dec=${_dec#0}
+    done
+    # "0" and "000" are the number zero, not the empty string.
+    if [ -z "$_dec" ]; then
+        _dec=0
+    fi
+    # Unix seconds are 10 digits for the next three centuries; a longer value
+    # would overflow and abort the arithmetic with no answer printed.
+    if [ "${#_dec}" -gt 11 ]; then
+        return 0
+    fi
+    printf '%s\n' "$_dec"
+}
+
+# epoch_now — the current epoch second, or 0 when `date` cannot answer. Every
+# caller treats 0 as "unknown": a failing clock tool must skip a decision, not
+# abort the script under `set -e` (a bare `now=$(date +%s)` does).
+epoch_now() {
+    _e=$(date +%s) || _e=0
+    _e=$(decimal "$_e")
+    printf '%s\n' "${_e:-0}"
+}
+
+# heartbeat_age — echo the daemon's heartbeat age in seconds, or nothing when
+# the heartbeat is unknown. Unknown is the contract in internal/state: a
+# missing key, the 0 sentinel, a non-numeric value and a non-canonical spelling
+# (a leading zero) are not a number of seconds, so no age can be derived from
+# them.
+heartbeat_age() {
+    _hb_raw=$(state_value heartbeat)
+    _hb=$(decimal "$_hb_raw")
+    if [ -z "$_hb" ] || [ "$_hb" = 0 ]; then
+        return 0
+    fi
+    # The daemon writes the heartbeat with %d, so a non-canonical spelling (a
+    # leading zero) is corruption, not the number it resembles. Report it as
+    # unknown rather than inventing an age from it, and keep "009" away from
+    # `$(( ))`, where mksh reads it as an invalid octal and aborts.
+    if [ "$_hb_raw" != "$_hb" ]; then
+        return 0
+    fi
+    _now=$(epoch_now)
+    # No usable clock: the age is unknown, not zero.
+    if [ "$_now" -le 0 ]; then
+        return 0
+    fi
+    _age=$((_now - _hb))
+    # A heartbeat in the future means the clock moved backwards; a negative
+    # age would read as fresh and as nonsense.
+    if [ "$_age" -lt 0 ]; then
+        _age=0
+    fi
+    printf '%s\n' "$_age"
 }
 
 # wait_for_exit <pid> — 0 once the process is gone, 1 if it outlived the window.
@@ -86,26 +188,361 @@ running_pid() {
 
 # ---------- lifecycle ----------
 
+# boot_id_now — the kernel's id for the current boot, or "unknown" when /proc
+# does not expose one. Both sides of the comparison come from the same call, so
+# an unavailable id matches an unavailable id instead of making every lock
+# permanently stale.
+boot_id_now() {
+    _boot=$(cat "$BOOTID" 2>/dev/null) || _boot=""
+    printf '%s\n' "${_boot:-unknown}"
+}
+
+# proc_starttime <pid> — echo field 22 (starttime) of /proc/<pid>/stat, or
+# nothing when that file cannot be read or parsed. Parsed in the shell, with no
+# awk/sed: field 2 (comm) is parenthesised and may itself contain spaces and
+# ")", so the fields are counted from the LAST ") " on the line. After it the
+# first field is state (field 3), which makes starttime the 20th field.
+proc_starttime() {
+    _stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+    case "$_stat" in
+        *') '*) : ;;
+        *) return 0 ;;
+    esac
+    _tail=${_stat##*') '}
+    # Split into fields without globbing: `set --` would otherwise expand a
+    # field containing * or ? against the working directory. A truncated line
+    # must not abort `set -e`; the field-count guard reports "unknown" (no
+    # output) instead of shifting past the end.
+    case $- in
+        *f*) _had_f=1 ;;
+        *) _had_f=0 ;;
+    esac
+    set -f
+    set -- $_tail
+    [ "$_had_f" -eq 1 ] || set +f
+    if [ "$#" -lt 20 ]; then
+        return 0
+    fi
+    shift 19
+    printf '%s\n' "$1"
+}
+
+# lock_holder — echo the pid recorded in the lock, or nothing when the lock is
+# absent, unreadable or holds something that is not a plain number. A
+# non-number must never reach kill: "-1" names a process group and would read
+# as alive forever, wedging every later command.
+lock_holder() {
+    [ -f "$LOCK/pid" ] || return 0
+    _holder=$(cat "$LOCK/pid" 2>/dev/null) || _holder=""
+    _holder=$(decimal "$_holder")
+    [ -n "$_holder" ] || return 0
+    printf '%s\n' "$_holder"
+}
+
+# lock_is_live <pid> — R9's identity: the same process *generation* that took
+# the lock is still running. The pid must be alive, the lock must come from this
+# boot when both boot ids are readable, and the recorded starttime must equal
+# the pid's current starttime. A recycled pid — even one whose argv mentions
+# wg-user — has a different starttime and is therefore stale.
+#
+# Fail-safe: when /proc/<pid>/stat cannot be read or parsed, the generation
+# cannot be disproved, so the lock is treated as live. Stealing a live lock is
+# worse than waiting out one we cannot judge. That does not cover a recorded
+# start that is not a number: the writer records either a starttime or
+# "unknown", so junk in that file is positive evidence of corruption and the
+# lock is stale.
+lock_is_live() {
+    _pid=$1
+    kill -0 "$_pid" 2>/dev/null || return 1
+    # The writer commits with the pid last, so a pid without these two files is
+    # a corrupt lock, not a live one.
+    _boot_rec=$(cat "$LOCK/boot" 2>/dev/null) || return 1
+    [ -n "$_boot_rec" ] || return 1
+    _start_rec=$(cat "$LOCK/start" 2>/dev/null) || return 1
+    [ -n "$_start_rec" ] || return 1
+
+    if [ "$_boot_rec" != unknown ]; then
+        _boot_now=$(boot_id_now)
+        if [ "$_boot_now" != unknown ] && [ "$_boot_rec" != "$_boot_now" ]; then
+            return 1
+        fi
+    fi
+
+    if [ "$_start_rec" = unknown ]; then
+        return 0
+    fi
+    _start_now=$(proc_starttime "$_pid")
+    if [ -z "$_start_now" ]; then
+        return 0
+    fi
+    _start_rec=$(decimal "$_start_rec")
+    # Junk in start is a corrupt lock, not a live one: fail-safe applies to a
+    # /proc value we could not read, never to a file this code wrote itself.
+    if [ -z "$_start_rec" ]; then
+        return 1
+    fi
+    _start_now=$(decimal "$_start_now")
+    if [ -z "$_start_now" ]; then
+        return 0
+    fi
+    if [ "$_start_rec" = "$_start_now" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# lock_age — echo how many seconds ago the lock directory was last modified, or
+# nothing when that cannot be read. A lock with no usable pid has no other
+# clock; its directory mtime is when the mkdir happened (writing boot/start/pid
+# inside it updates it, but those locks have a pid and never get here).
+lock_age() {
+    _mt=$(stat -c %Y "$LOCK" 2>/dev/null) || return 0
+    _mt=$(decimal "$_mt")
+    [ -n "$_mt" ] || return 0
+    _now=$(epoch_now)
+    # No usable clock: no age. lock_acquire's poll-count fallback still keeps a
+    # pid-less lock from wedging every command.
+    if [ "$_now" -le 0 ]; then
+        return 0
+    fi
+    _age=$((_now - _mt))
+    if [ "$_age" -lt 0 ]; then
+        _age=0
+    fi
+    printf '%s\n' "$_age"
+}
+
+# lock_marker_age — how many seconds ago the steal marker was created, or
+# nothing when that cannot be read. The marker is an empty directory, so its
+# mtime is its creation time.
+lock_marker_age() {
+    _mt=$(stat -c %Y "$LOCK/steal" 2>/dev/null) || return 0
+    _mt=$(decimal "$_mt")
+    [ -n "$_mt" ] || return 0
+    _now=$(epoch_now)
+    if [ "$_now" -le 0 ]; then
+        return 0
+    fi
+    _age=$((_now - _mt))
+    if [ "$_age" -lt 0 ]; then
+        _age=0
+    fi
+    printf '%s\n' "$_age"
+}
+
+# lock_steal <expected-holder> — take over a stale lock. Exactly one waiter may
+# do this at a time: `mkdir $LOCK/steal` is the arbitration, and the marker also
+# stops the other waiters from removing the lock while we work on it (they
+# cannot create their own marker, and removing a lock without one would be how
+# two commands both come to believe they hold it). The holder is re-read and its
+# full identity re-checked after taking the marker, so a lock that became live
+# in that window is left alone. Returns 0 when the lock was removed.
+lock_steal() {
+    _expected=$1
+    if ! mkdir "$LOCK/steal" 2>/dev/null; then
+        # A waiter that was killed between taking the marker and removing the
+        # lock would leave the marker behind, and every later takeover would
+        # be blocked by it — the module could never be started again. Reclaim
+        # a marker that is older than the grace; a younger one belongs to a
+        # waiter that is still running.
+        _sage=$(lock_marker_age)
+        if [ -n "$_sage" ] && [ "$_sage" -gt "$LOCK_STALE" ]; then
+            rmdir "$LOCK/steal" 2>/dev/null || return 1
+            mkdir "$LOCK/steal" 2>/dev/null || return 1
+        else
+            return 1
+        fi
+    fi
+    _cur=$(lock_holder)
+    if [ "$_cur" != "$_expected" ]; then
+        rmdir "$LOCK/steal" 2>/dev/null || true
+        return 1
+    fi
+    if [ -n "$_cur" ] && lock_is_live "$_cur"; then
+        rmdir "$LOCK/steal" 2>/dev/null || true
+        return 1
+    fi
+    # Nobody else can replace the lock while our marker is in place, so this
+    # only ever removes the stale holder's lock.
+    rm -rf "$LOCK"
+    return 0
+}
+
+# lock_acquire — take the lock, or wait for the command that holds it.
+# Re-entrant: restart/reload hold one acquisition across their stop+start pair,
+# and a nested acquire (cmd_start/cmd_stop called from there) only bumps the
+# depth, so it can never deadlock against itself.
+lock_acquire() {
+    if [ "$LOCK_DEPTH" -gt 0 ]; then
+        LOCK_DEPTH=$((LOCK_DEPTH + 1))
+        return 0
+    fi
+    pidless=0
+    i=0
+    while [ "$i" -lt "$LOCK_TRIES" ]; do
+        if mkdir "$LOCK" 2>/dev/null; then
+            # boot and start first, pid last: pid is the commit point, so a lock
+            # that has a pid has a complete identity, and one without a pid is
+            # judged by the directory's age instead.
+            _start=$(proc_starttime "$$")
+            if ! { printf '%s\n' "$(boot_id_now)" > "$LOCK/boot" \
+                    && printf '%s\n' "${_start:-unknown}" > "$LOCK/start" \
+                    && printf '%s\n' "$$" > "$LOCK/pid"; }; then
+                rm -rf "$LOCK"
+                log_err "cannot record the lock holder in $LOCK"
+                return 1
+            fi
+            LOCK_DEPTH=1
+            return 0
+        fi
+        holder=$(lock_holder)
+        if [ -n "$holder" ]; then
+            pidless=0
+            if lock_is_live "$holder"; then
+                : # a live holder: wait for it
+            else
+                # Dead, pre-reboot, a corrupt lock, or a recycled pid: the
+                # generation the lock recorded is gone.
+                lock_steal "$holder" || true
+            fi
+        else
+            # No readable pid: the mkdir -> write window, or a crash in it.
+            # Only the directory's age can tell a live writer from a corpse.
+            age=$(lock_age)
+            if [ -n "$age" ]; then
+                pidless=0
+                if [ "$age" -gt "$LOCK_STALE" ]; then
+                    lock_steal "" || true
+                fi
+            else
+                # stat (or the clock) is unavailable, so no age can be read.
+                # Fail over to counting polls: a lock that stays pid-less for
+                # the whole attempt is stolen, so a missing `stat -c %Y` cannot
+                # wedge every command. Trade-off: a *live* writer whose lock we
+                # cannot age would be stolen too, but the mkdir -> write window
+                # is milliseconds, so by the end of the 5 s budget that writer
+                # is either finished or hung.
+                pidless=$((pidless + 1))
+                if [ "$pidless" -ge $((LOCK_TRIES - 2)) ]; then
+                    lock_steal "" || true
+                fi
+            fi
+        fi
+        sleep "$LOCK_POLL"
+        i=$((i + 1))
+    done
+    log_err "another wg-user command is running"
+    return 1
+}
+
+# lock_release — drop one acquisition. The directory is removed only when the
+# outermost acquire is released, so restart/reload keep the lock across the
+# stop+start pair while cmd_start/cmd_stop stay callable on their own.
+lock_release() {
+    [ "$LOCK_DEPTH" -gt 0 ] || return 0
+    LOCK_DEPTH=$((LOCK_DEPTH - 1))
+    [ "$LOCK_DEPTH" -eq 0 ] || return 0
+    lock_drop
+}
+
+# lock_drop — release everything, but only when this process wrote the lock.
+# The traps use it so a signal cannot leak the lock; it is safe to call twice
+# and never deletes a lock another command owns.
+lock_drop() {
+    LOCK_DEPTH=0
+    [ "$(lock_holder)" = "$$" ] || return 0
+    rm -rf "$LOCK"
+}
+
+# A failed start or stop must not leave the lock behind: release it on every
+# exit path, including HUP (without a trap the cleanup would depend on the EXIT
+# trap firing on signal death, which is shell-dependent). lock_drop refuses a
+# lock it does not own, so this is safe for subcommands that never take one.
+trap 'lock_drop' EXIT
+trap 'lock_drop; exit 130' INT
+trap 'lock_drop; exit 143' TERM
+trap 'lock_drop; exit 129' HUP
+
+# rotate_log — move an oversized log aside before the next start truncates it.
+# `start` opens log/wg-user.log with `>`, so a log that grew past 1 MiB would
+# lose its evidence there. Exactly one backup is kept: the second rotation
+# overwrites wg-user.log.1 rather than growing a chain of files on a 2 GiB
+# /data partition.
+rotate_log() {
+    # `set -eu` forbids `[ … ] && [ … ] && mv …` here: a false condition
+    # returns 1 and would abort the caller.
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ]; then
+        mv -f "$LOG" "$LOG.1"
+    fi
+}
+
 cmd_start() {
+    # The lock is taken before anything else: two starts must not overlap, and
+    # a start that cannot get the lock must not clear the stop sentinel.
+    lock_acquire || return 1
+
+    # The watchdog's own start must never undo a deliberate stop: it sampled
+    # the health before the user stopped the daemon, and that sample is up to
+    # one interval old. The marker tells a supervised call from a human one.
+    # Returning 0 (not an error) is deliberate: the watcher must not log a
+    # failure for a stop the user asked for.
+    if [ "${WGU_SUPERVISED:-0}" = 1 ] && [ -f "$STOPPEDFILE" ]; then
+        log_info "not starting: the user stopped the daemon"
+        lock_release
+        return 0
+    fi
+
     if pid=$(running_pid); then
+        # The user asked for the daemon to be up; a sentinel next to a live
+        # daemon would make healthcheck report a stop that is not happening.
+        rm -f "$STOPPEDFILE"
         log_info "wg-user already running (pid $pid)"
+        lock_release
         return 0
     fi
     if [ ! -x "$BIN" ]; then
         log_err "binary not installed: $BIN. Run 'customize.sh' or 'install.sh'."
+        lock_release
         return 1
     fi
     if [ ! -f "$CONF" ]; then
         log_err "config not found: $CONF"
+        lock_release
         return 1
     fi
 
+    # Only after the checks that can fail (binary, config): a failed start must
+    # not erase a deliberate stop. This is the only place that clears the
+    # sentinel, which is why a deliberate stop survives until a real start
+    # (service.sh's at boot, or the user's).
+    rm -f "$STOPPEDFILE"
+
     log_info "starting wg-user..."
+    # Before the truncation below: the old log is worth keeping.
+    rotate_log
     nohup "$BIN" run -c "$CONF" > "$LOG" 2>&1 &
     pid=$!
     # temp + rename, like internal/state: the WebUI polls status every 5s and
     # must never read a half-written pidfile.
-    printf '%s\n' "$pid" > "$PIDFILE.tmp" && mv -f "$PIDFILE.tmp" "$PIDFILE"
+    #
+    # The temp name is per-process. A shared "$PIDFILE.tmp" let two starts that
+    # overlapped in this window consume each other's file: one `mv` moved the
+    # file the other had just written, so the loser's `mv` failed with
+    # "cannot stat" after its daemon was already spawned. The lock is supposed
+    # to make the overlap impossible, but a stale lock can be stolen, so the
+    # file name must not depend on the lock having held. `$$` is this `sh
+    # wg-user` process (cmd_start runs at top level, never in a subshell), so
+    # two concurrent starts have different values.
+    _pidtmp="$PIDFILE.$$.tmp"
+    if ! { printf '%s\n' "$pid" > "$_pidtmp" && mv -f "$_pidtmp" "$PIDFILE"; }; then
+        rm -f "$_pidtmp"
+        log_err "cannot record the daemon pid in $PIDFILE"
+        # Without the pidfile nothing can find this daemon again, so do not
+        # leave it running untracked.
+        kill "$pid" 2>/dev/null || true
+        lock_release
+        return 1
+    fi
 
     if [ -e "/proc/$pid/oom_score_adj" ]; then
         echo -1000 > "/proc/$pid/oom_score_adj" 2>/dev/null \
@@ -118,17 +555,25 @@ cmd_start() {
         log_err "wg-user exited immediately. Last log:"
         tail -n 20 "$LOG" >&2
         rm -f "$PIDFILE"
+        lock_release
         return 1
     fi
     log_info "wg-user started (pid $pid). Logs: $LOG"
+    lock_release
 }
 
 cmd_stop() {
+    lock_acquire || return 1
     if ! pid=$(running_pid); then
         # Gone, or a pidfile naming a stranger: dropping the file is safe,
         # signalling it is not.
         rm -f "$PIDFILE"
+        # The user asked for the daemon to be down. The sentinel is what keeps
+        # the watchdog from healing it back up — and from restarting it for a
+        # config edit made while it is down.
+        printf '%s\n' "$(epoch_now)" > "$STOPPEDFILE"
         log_info "wg-user not running"
+        lock_release
         return 0
     fi
     log_info "stopping wg-user (pid $pid)..."
@@ -148,38 +593,91 @@ cmd_stop() {
         done
         if kill -0 "$pid" 2>/dev/null; then
             # Keep the pidfile: the process is still tracked, and the next stop
-            # retries instead of losing it.
+            # retries instead of losing it. No sentinel: the daemon is alive.
             log_err "wg-user (pid $pid) survived SIGKILL"
+            lock_release
             return 1
         fi
         log_info "wg-user killed"
     fi
     rm -f "$PIDFILE"
+    # The user asked for the daemon to be down: record it, so the watchdog
+    # leaves it alone (and so a config edit made while it is down does not
+    # start it either).
+    printf '%s\n' "$(epoch_now)" > "$STOPPEDFILE"
+    lock_release
     return 0
 }
 
 cmd_restart() {
+    # One lock level is held across the whole stop+start pair. Without it a
+    # user `stop` (or uninstall.sh's) landing between the two would write
+    # run/stopped and have the following start erase it, bringing the daemon
+    # back after a deliberate stop. cmd_stop/cmd_start acquire and release one
+    # level each, so the nested calls never mkdir and never deadlock.
+    lock_acquire || return 1
+    # Same rule as cmd_start, checked before the stop half: a supervised
+    # restart of a daemon the user stopped would stop nothing and then bring
+    # it back, erasing the sentinel. Refuse both halves and return 0.
+    if [ "${WGU_SUPERVISED:-0}" = 1 ] && [ -f "$STOPPEDFILE" ]; then
+        log_info "not starting: the user stopped the daemon"
+        lock_release
+        return 0
+    fi
     cmd_stop
+    # Test hook: cli_test.sh uses it to attempt a concurrent stop while this
+    # process holds the lock across the pair. Nothing in the shipped module
+    # sets it.
+    _pause=$(decimal "${WGU_TEST_RESTART_PAUSE:-0}")
+    # Cap the hook: a stray environment value must not hold the lock for hours.
+    if [ -n "$_pause" ] && [ "$_pause" -gt 10 ]; then
+        _pause=10
+    fi
+    if [ -n "$_pause" ] && [ "$_pause" -gt 0 ]; then
+        sleep "$_pause"
+    fi
     cmd_start
+    lock_release
 }
 
 cmd_reload() {
+    # The lock is taken before anything else: the sentinel check and the
+    # restart below must not race a concurrent start/stop. cmd_restart takes
+    # the same lock again, which is re-entrant.
+    lock_acquire || return 1
+
+    # A stopped daemon is not to be resurrected by a reload: the user asked for
+    # it to be down, and the watcher's health sample can be up to one interval
+    # old, so a `stop` landing inside it would be undone by the restart this
+    # command performs. A reload while stopped is a no-op, not an error.
+    if [ -f "$STOPPEDFILE" ]; then
+        log_info "wg-user was stopped by the user; not reloading"
+        lock_release
+        return 0
+    fi
+
     if [ ! -f "$CONF" ]; then
         log_err "no config at $CONF"
+        lock_release
         return 1
     fi
     if [ ! -x "$BIN" ]; then
         log_err "binary not installed: $BIN"
+        lock_release
         return 1
     fi
     log_info "configtest $CONF"
     # configtest explains a bad file on stderr; its "Config OK" is noise here.
     if ! "$BIN" configtest -c "$CONF" >/dev/null; then
         log_err "configtest FAILED; not reloading. See $LOG for details."
+        lock_release
         return 1
     fi
     log_info "config OK; restarting"
     cmd_restart
+    _reload_rc=$?
+    lock_release
+    return "$_reload_rc"
 }
 
 # ---------- reporting ----------
@@ -225,6 +723,93 @@ cmd_status() {
     else
         log_info "transport: $detail ($tstate)"
     fi
+
+    # Why the transport is down, and whether the daemon is still ticking.
+    # transport_error is empty while healthy (and when transport is closed),
+    # so an empty value is no news — print nothing.
+    err=$(state_value transport_error)
+    if [ -n "$err" ]; then
+        log_info "last error: $err"
+    fi
+
+    # heartbeat=0, a missing key (0.3.2's state file), a non-numeric value, a
+    # non-canonical spelling like "009" and no usable clock all mean "unknown":
+    # heartbeat_age returns nothing for them, so stay silent rather than warn —
+    # an old daemon is not a wedged one. heartbeat_age is the only place the
+    # value is normalised, so a leading zero can never reach `$(( ))` (mksh
+    # reads "009" as an invalid octal and would abort the whole command).
+    _age=$(heartbeat_age)
+    if [ -n "$_age" ]; then
+        log_info "heartbeat: ${_age}s ago"
+        # The override comes from the environment: normalise it like
+        # cmd_healthcheck does, or `test` fails on junk and aborts under -e.
+        _timeout=$(decimal "${WGU_HEARTBEAT_TIMEOUT:-45}")
+        if [ -z "$_timeout" ]; then
+            _timeout=45
+        fi
+        if [ "$_age" -gt "$_timeout" ]; then
+            log_warn "daemon heartbeat is ${_age}s old; it may be frozen or wedged"
+        fi
+    fi
+    return 0
+}
+
+# health_note <message> — explain a non-healthy answer to a human. A watchdog
+# polls `healthcheck` every few seconds and owns its stderr, so a note is only
+# printed when stderr is a terminal: a log must not gain a line per tick.
+health_note() {
+    if [ -t 2 ]; then
+        log_warn "$1"
+    fi
+}
+
+# cmd_healthcheck — answer, in one word on stdout, the one question a watchdog
+# asks every few seconds: is the daemon up and ticking? The word table is the
+# interface (docs/superpowers/specs/2026-12-02-runtime-observability-design.md
+# §4.4):
+#
+#   healthy  the pidfile's daemon is alive and its heartbeat is fresh   exit 0
+#   stopped  run/stopped exists: the user asked for the daemon down     exit 0
+#   dead     the pidfile's daemon is missing, gone, or a stranger       exit 1
+#   stale    the daemon is alive but its heartbeat is old or unknown    exit 1
+#
+# stdout carries the word and nothing else — the watchdog parses it — so no
+# branch may print a log line there.
+cmd_healthcheck() {
+    # `stopped` wins over everything: a daemon the user stopped on purpose is
+    # not ill, and the watchdog must not bring it back.
+    if [ -f "$STOPPEDFILE" ]; then
+        printf 'stopped\n'
+        return 0
+    fi
+
+    if ! running_pid >/dev/null; then
+        health_note "no running wg-user daemon (pidfile $PIDFILE)"
+        printf 'dead\n'
+        return 1
+    fi
+
+    _age=$(heartbeat_age)
+    if [ -z "$_age" ]; then
+        health_note "run/state has no usable heartbeat; cannot tell whether the daemon is ticking"
+        printf 'stale\n'
+        return 1
+    fi
+
+    # Same override as `status`, but normalised: a non-numeric value would
+    # make `test` fail and abort the script under `set -e`, leaving the
+    # watchdog with no answer at all.
+    _timeout=$(decimal "${WGU_HEARTBEAT_TIMEOUT:-45}")
+    if [ -z "$_timeout" ]; then
+        _timeout=45
+    fi
+    if [ "$_age" -gt "$_timeout" ]; then
+        health_note "daemon heartbeat is ${_age}s old; it may be frozen or wedged"
+        printf 'stale\n'
+        return 1
+    fi
+
+    printf 'healthy\n'
     return 0
 }
 
@@ -292,6 +877,7 @@ case "${1:-}" in
     restart)      cmd_restart ;;
     reload)       cmd_reload ;;
     status)       cmd_status ;;
+    healthcheck)  cmd_healthcheck ;;
     log)          shift; cmd_log "$@" ;;
     save-config)  shift; cmd_save_config "$@" ;;
     version)      cmd_version ;;

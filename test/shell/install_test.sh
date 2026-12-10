@@ -447,6 +447,38 @@ assert_absent "$mod/run/watcher.pid"
 wait "$_wpid" 2>/dev/null || true
 pass "watcher stopped before the daemon"
 
+# ---------- I3. the escalation re-proves the pid before SIGKILL ----------
+
+# The watcher was proven ours before the bounded wait, but that proof can be up
+# to 5 s old. In those 5 s it can stop being the watcher: a trap that execs
+# another program replaces the process image, so /proc/<pid>/cmdline no longer
+# names wg-user-reload. SIGKILL at that point would hit a stranger.
+printf '== I3. uninstall does not SIGKILL a pid it can no longer prove\n'
+mod="$TMP/i3"
+new_module "$mod"
+cp "$ROOT/uninstall.sh" "$mod/uninstall.sh"
+cat > "$mod/wg-user-reload" <<'STUB_EOF'
+#!/bin/sh
+# A watcher that survives the TERM by becoming a different process: the trap
+# runs after the current child, and `exec` replaces the image, so the pid is
+# unchanged while /proc/<pid>/cmdline stops naming this module's watcher.
+trap 'exec sleep 30' TERM
+while :; do sleep 1; done
+STUB_EOF
+chmod 0755 "$mod/wg-user-reload"
+"$mod/wg-user-reload" &
+_wpid=$!
+printf '%s\n' "$_wpid" > "$mod/run/watcher.pid"
+if ! out=$(sh -x "$mod/uninstall.sh" 2>&1); then
+    fail "uninstall.sh exited non-zero on a watcher that changed its image:
+$out"
+fi
+kill -0 "$_wpid" 2>/dev/null \
+    || fail "uninstall.sh SIGKILLed a pid it could no longer prove was its watcher"
+kill -TERM "$_wpid" 2>/dev/null || true
+wait "$_wpid" 2>/dev/null || true
+pass "escalation re-proves the pid"
+
 # Same again with a stale pidfile that names a stranger: it must not be
 # signalled, but the pidfile is still cleaned up and the uninstall still exits 0.
 printf '== I2. a watcher.pid naming a stranger is removed, not signalled\n'

@@ -268,10 +268,15 @@ A working transport is a chain; check it in this order.
    ```sh
    adb shell su -c "/data/adb/modules/wg-user/wg-user status"
    # wg-user: running (pid …)
+   # last log: <the daemon's last log line>
    # transport: wss://your-server.example.com:443 (connected)
+   # heartbeat: 3s ago
    ```
 
-   `run/state` carries the same snapshot (`transport_state=connected`).
+   `run/state` carries the same snapshot (`transport_state=connected`). A
+   healthy daemon prints no `last error:` line — that one appears only while
+   the transport is failing — and the `heartbeat:` age keeps counting up
+   while the daemon sits idle.
 
 3. **WireGuard handshakes** — on the VPS:
 
@@ -300,23 +305,39 @@ A working transport is a chain; check it in this order.
 
 ## 8. Troubleshooting
 
-**What the phone reports (0.3.0).** `internal/wstunnel` has no logger. While
-the transport is retrying, `wg-user status` prints the state and says nothing
-about the cause:
+**What the phone reports (0.3.3 and later).** Start with `wg-user status`: it
+prints the transport's most recent failure and the daemon's heartbeat age, so
+the cause is usually already on screen.
 
+```sh
+adb shell su -c "/data/adb/modules/wg-user/wg-user status"
+# wg-user: running (pid 1234)
+# last log: <the daemon's last log line>
+# transport: wss://your-server.example.com:443 (reconnecting)
+# last error: wstunnel: dial: tcp 203.0.113.10:443: i/o timeout
+# heartbeat: 3s ago
 ```
-wg-user: running (pid 1234)
-last log: <the daemon's last log line>
-transport: wss://your-server.example.com:443 (reconnecting)
-```
 
-`last log:` stays free of transport errors in 0.3.0: the error text is *not*
-written to `log/wg-user.log` while the client retries. A line appears there
-only when a failure is permanent and ends the process (`wg-user: …`, exit 1).
-So do not wait for a message that will never be printed: use the checks below.
+- **`last error:`** is the last transport failure — a failed dial, a failed
+  handshake, or a lost connection — reduced to one line. It is absent while
+  the connection is healthy, so a missing line means the transport is not
+  currently failing. The retry errors are still not written to
+  `log/wg-user.log` — they live in the state file and are shown here; the log
+  gets a line only when a failure is permanent and ends the process
+  (`wg-user: …`, exit 1).
+- **`heartbeat:`** is how long ago the daemon last wrote `run/state`; it
+  writes every 10 s even when nothing changes. Under about 45 s means the
+  process is ticking. A `daemon heartbeat is … old` warning — or no heartbeat
+  line at all, which means *unknown*, e.g. a state file from an older install
+  — points at a process that is alive but wedged: `wg-user healthcheck`
+  answers `stale`, and the watcher restarts it after 10 s of that same
+  answer. Without the watcher, `wg-user restart`.
 
-- **`transport: <URL> (reconnecting)`, no error text.** That means the
-  WebSocket upgrade is not completing. In order:
+If the heartbeat is fresh, the daemon is running and the cause is in the
+transport or the server; work through the checks below in order.
+
+- **`transport: <URL> (reconnecting)`, with or without a `last error:`.**
+  That means the WebSocket upgrade is not completing. In order:
   1. Read the **server's** `wstunnel` log — it is the side that knows why
      (bad path, blocked upgrade, refused forward).
   2. Confirm the server was started with `--websocket-mask-frame`; without

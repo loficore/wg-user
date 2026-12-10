@@ -11,12 +11,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,6 +38,16 @@ import (
 // version is the build version, overridden at link time with
 // -ldflags "-X main.version=$(VERSION)".
 var version = "dev"
+
+// heartbeatEvery is how often the daemon rewrites run/state when nothing
+// changed. The rewrite exists only to advance the heartbeat, which is how shell
+// and WebUI readers tell a quiet daemon from a frozen one. It is a var, not a
+// const, so tests can shorten it.
+var heartbeatEvery = 10 * time.Second
+
+// transportClosed is the wstunnel client's terminal state, after Close. It is a
+// literal like "off": cmd does not import the client's private state names.
+const transportClosed = "closed"
 
 // Exit codes. A config or usage problem is distinct from a runtime failure so
 // the shell CLI can tell "your file is wrong" from "the tunnel died".
@@ -151,6 +163,10 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 		return exitUsage
 	}
 
+	// wireproxy logs every DNS lookup on the standard logger; see
+	// chatterFilter. Install the filter before a routine can resolve anything.
+	log.SetOutput(&chatterFilter{w: stderr, verbose: opts.verbose})
+
 	// Android freezes a per-app cgroup (/uid_<uid>/pid_<pid>) when the app is
 	// backgrounded, and every process started from that app inherits it — the
 	// WebUI runs inside the KernelSU app, so "restart" from there used to hand
@@ -241,47 +257,81 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 		transportState = client.State()
 	}
 
+	// snapshot reads the transport's current state and last error. In off mode
+	// there is no transport to ask, so both keep their startup values.
+	snapshot := func() state.State {
+		s := state.State{
+			Transport:       transport,
+			TransportState:  transportState,
+			TransportDetail: detail,
+		}
+		if client != nil {
+			s.TransportState = client.State()
+			s.TransportError = client.LastError()
+			// Close does not clear LastError, so a deliberate shutdown would
+			// otherwise publish the error that preceded it as a live failure.
+			if s.TransportState == transportClosed {
+				s.TransportError = ""
+			}
+		}
+		return s
+	}
+
 	// The daemon can be started before the shell has created run/.
 	statePath := statePathFor(cfg.Path)
+	initial := snapshot()
+	initial.Updated = time.Now()
+	initial.Heartbeat = initial.Updated
 	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
 		fmt.Fprintf(stderr, "wg-user: state: %v\n", err)
-	} else if err := writeState(statePath, transport, transportState, detail); err != nil {
+	} else if err := writeState(statePath, initial); err != nil {
 		fmt.Fprintf(stderr, "wg-user: %v\n", err)
 	}
 
-	// The state file caches client.State: rewrite it only on a real change,
-	// once a second, so shell readers see reconnects without the daemon
-	// touching the file every tick.
+	// The state file carries the transport state, the transport's last error
+	// and a heartbeat. due decides every rewrite: a real change is written on
+	// the next tick, and an unchanged snapshot is rewritten only once per
+	// heartbeatEvery, so the daemon does not busy-write but a frozen one still
+	// goes stale. The poller runs in both transport modes: off mode has no
+	// transport, but its heartbeat still has to show the daemon is alive.
 	stopPoll := make(chan struct{})
-	var pollDone chan struct{}
-	if client != nil {
-		pollDone = make(chan struct{})
-		go func() {
-			defer close(pollDone)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
 
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
 
-			last := transportState
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-stopPoll:
-					return
-				case <-ticker.C:
-					current := client.State()
-					if current == last {
-						continue
-					}
-					last = current
-					if err := writeState(statePath, transport, current, detail); err != nil {
-						fmt.Fprintf(stderr, "wg-user: %v\n", err)
-					}
+		prev := initial
+		lastWrite := initial.Heartbeat
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopPoll:
+				return
+			case now := <-ticker.C:
+				cur := snapshot()
+				if !due(prev, cur, lastWrite, now) {
+					continue
 				}
+				cur.Heartbeat = now
+				if sameContent(prev, cur) {
+					// A heartbeat-only rewrite keeps updated at the last
+					// content change, which is what its readers mean by it.
+					cur.Updated = prev.Updated
+				} else {
+					cur.Updated = now
+				}
+				if err := writeState(statePath, cur); err != nil {
+					fmt.Fprintf(stderr, "wg-user: %v\n", err)
+					continue
+				}
+				prev = cur
+				lastWrite = now
 			}
-		}()
-	}
+		}
+	}()
 
 	var runErr error
 	if client != nil {
@@ -325,9 +375,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 
 	close(stopPoll)
-	if pollDone != nil {
-		<-pollDone
-	}
+	<-pollDone
 
 	if err := os.Remove(statePath); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		fmt.Fprintf(stderr, "wg-user: %v\n", err)
@@ -345,15 +393,54 @@ func statePathFor(configPath string) string {
 	return filepath.Clean(filepath.Join(filepath.Dir(configPath), "..", "run", "state"))
 }
 
-// writeState replaces the state file with one snapshot of the daemon.
-func writeState(path, transport, transportState, detail string) error {
-	return state.Write(path, state.State{
-		PID:             os.Getpid(),
-		Transport:       transport,
-		TransportState:  transportState,
-		TransportDetail: detail,
-		Updated:         time.Now(),
-	})
+// writeState replaces the state file with one snapshot of the daemon, filling
+// in the pid this process runs under. Every write — startup and heartbeat —
+// goes through here.
+func writeState(path string, s state.State) error {
+	s.PID = os.Getpid()
+	return state.Write(path, s)
+}
+
+// sameContent reports whether two snapshots have the same content: the fields
+// whose change counts as a real state change, as opposed to a heartbeat-only
+// rewrite.
+func sameContent(a, b state.State) bool {
+	return a.Transport == b.Transport &&
+		a.TransportState == b.TransportState &&
+		a.TransportDetail == b.TransportDetail &&
+		a.TransportError == b.TransportError
+}
+
+// due is the single decision point for rewriting the state file: a content
+// change is written at once, and an unchanged snapshot only once per
+// heartbeatEvery so the heartbeat keeps advancing.
+func due(prev, cur state.State, lastWrite, now time.Time) bool {
+	return !sameContent(prev, cur) || now.Sub(lastWrite) >= heartbeatEvery
+}
+
+// chatterFilter wraps the standard logger's output. The only standard-library
+// logger user in the daemon is wireproxy: every DNS lookup goes through
+// VirtualTun.Resolve, which logs "Resolving address for %s" on the standard
+// logger (wireproxy@v1.1.3/routine.go:124), burying real errors under one line
+// per lookup. Non-verbose mode drops exactly those lines; everything else — a
+// failed dial, a fatal error — still reaches the writer.
+//
+// It is installed with log.SetOutput, which is safe: wireproxy never calls
+// log.Set*, so nothing overwrites it, and the daemon's own wg-user: lines use
+// wgdevice.Logger straight to stderr, so they never pass through this filter.
+type chatterFilter struct {
+	w       io.Writer
+	verbose bool
+}
+
+// Write drops wireproxy's DNS chatter unless verbose. It reports the full
+// length even when it discards p: the standard logger treats any short write as
+// an error and prints that error for every dropped line.
+func (f *chatterFilter) Write(p []byte) (int, error) {
+	if !f.verbose && bytes.Contains(p, []byte("Resolving address for ")) {
+		return len(p), nil
+	}
+	return f.w.Write(p)
 }
 
 // newLogger builds wireguard-go's logger on w, which must be safe for

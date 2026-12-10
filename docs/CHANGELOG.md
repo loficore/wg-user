@@ -2,6 +2,79 @@
 
 All notable changes to this project are documented here.
 
+## [0.3.3] — 2026-12-02
+
+This release is about one situation: the daemon was **alive but no longer
+doing anything**. It kept its pid file, kept its port and stopped moving
+traffic — and nothing in `status` said so, so the only visible symptom was
+a tunnel that does not work and a restart that changes nothing.
+
+### Added
+
+- **`wg-user status` now says whether the daemon is ticking, and why the
+  transport last failed.** Two new lines:
+  `heartbeat: 12s ago` (how long ago the daemon last wrote `run/state`) and
+  `last error: …` (the transport's most recent failure — a dial error, a
+  handshake error, or a lost connection).
+  A heartbeat older than 45 s adds a warning — *daemon heartbeat is 61s old;
+  it may be frozen or wedged*. `last error:` is printed only while there is
+  a failure to report, and it is one sanitised line, so it cannot break the
+  state file.
+
+  The daemon writes that heartbeat every 10 seconds even when nothing else
+  changes, so a daemon that is stuck stops advancing it while an idle but
+  healthy one keeps going. The WebUI shows the same two things: the last
+  transport error under the status card, and a "no heartbeat for N s" note.
+
+- **`wg-user healthcheck` answers the watchdog's question in one word** —
+  `healthy`, `stopped`, `dead` or `stale` — on stdout and nothing else. The
+  exit code is 0 for `healthy` and `stopped`, 1 for `dead` and `stale`.
+  `stale` is the case this release is about: the daemon is alive, but its
+  heartbeat is old or missing, which `status` used to report as an ordinary
+  running daemon.
+
+- **The reload watcher now supervises health, not only the config.** Every
+  tick it asks `healthcheck`; a `dead` daemon is started and a `stale` one
+  is restarted — but only after the *same* answer has persisted for 10
+  seconds of wall-clock time, so a slow boot or a `dead`/`stale` flap never
+  turns into a restart storm. A failed attempt backs off (5 s, 10 s, 20 s,
+  40 s, 60 s by default), and a TERM ends the watcher at once instead of
+  waiting for the daemon it is supervising.
+
+### Fixed
+
+- **`wg-user stop` stays stopped.** A stop now leaves the sentinel
+  `run/stopped`, and while it exists neither the watcher nor a config edit
+  brings the daemon back up — only a real `wg-user start` (the boot service,
+  or you) clears it. Before, a deliberate stop could be undone a few
+  seconds later by the watcher.
+
+- **Two starts can no longer race.** `start`, `stop` and `restart` take a
+  lock (`run/lock`) that names the *process generation* holding it, so a
+  lock left over from before a reboot, or a recycled pid, cannot wedge the
+  module — and two daemons can no longer fight over the same port.
+
+- **The log is not buried any more.** wireproxy logs one line per DNS
+  lookup (`Resolving address for …`); those lines are dropped unless the
+  daemon runs with `-v`, so a real error is visible in `log/wg-user.log`.
+  The log is also rotated: once it passes 1 MiB, the next start moves it to
+  `log/wg-user.log.1` instead of truncating it.
+
+### Notes
+
+- `run/state` has two new keys, `transport_error` and `heartbeat`, next to
+  the five it always had. A state file written by 0.3.2 is still read — its
+  heartbeat is then *unknown*, not *old* — and readers that do not know the
+  keys are unaffected. `heartbeat=0` means "unknown", never a timestamp, and
+  no reader does arithmetic on it.
+- CI now runs the test suite with the race detector (`make test-race`) as
+  its own step, and both workflows read the Go toolchain from `.go-version`
+  (1.26.5) instead of a floating `1.26.x`, so a CI run and a local build
+  use the same compiler.
+- No breaking changes: configs, keys, scripts and the existing subcommands
+  are unchanged. `healthcheck` is new, `status` prints two more lines, and
+  `stop` now leaves a sentinel behind.
+
 ## [0.3.2] — 2026-11-15
 
 ### Fixed

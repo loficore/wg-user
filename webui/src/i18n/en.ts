@@ -23,6 +23,8 @@ export const en = {
     'transport.reconnecting': 'Reconnecting',
     'transport.off': 'Off',
     'transport.unknown': 'Unknown',
+    'transport.lastError': 'Last error: {msg}',
+    'transport.stale': 'No heartbeat for {secs}s — the daemon may be frozen',
 
     'config.title': 'Config',
     'config.path': '(etc/wireproxy.conf)',

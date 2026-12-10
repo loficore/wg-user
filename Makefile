@@ -25,22 +25,26 @@ PKG_FILES := module.prop customize.sh uninstall.sh sepolicy.rule service.sh wg-u
 # the archive root, exactly as zipinfo -1 prints them. The list is deliberately
 # runtime-only: docs/, LICENSE and sepolicy.rule are packaged but not asserted
 # (a missing doc degrades the package, a missing script/binary breaks it).
+# common/watchdog.sh is required because service.sh copies it to
+# wg-user-reload at boot and aborts under `set -eu` when that copy fails.
 PKG_REQUIRED := module.prop wg-user service.sh customize.sh uninstall.sh \
-	common/util.sh common/abi.sh webroot/app.js webroot/index.html \
+	common/util.sh common/abi.sh common/watchdog.sh \
+	webroot/app.js webroot/index.html \
 	etc/wireproxy.conf.example \
 	bin/arm64-v8a/wg-user bin/armeabi-v7a/wg-user \
 	bin/x86_64/wg-user bin/x86/wg-user
 
-.PHONY: build build-go test webui webui-clean clean check-bins check-archive package package-only verify interop help FORCE
+.PHONY: build build-go test test-race webui webui-clean clean check-bins check-archive package package-only verify interop help FORCE
 
 help:
 	@echo "make build      - cross-compile the single wg-user binary for 4 arches"
 	@echo "make build-go   - same as build (kept for CI compatibility)"
 	@echo "make test       - go vet + go test"
+	@echo "make test-race  - go test -race ./... (needs cgo/gcc)"
 	@echo "make webui      - rebuild the Preact+Tailwind KSU WebUI (needs node)"
 	@echo "make clean      - remove build artifacts"
 	@echo "make package    - zip the module for distribution (after build)"
-	@echo "make verify     - shell syntax checks (+ CLI/install tests when present)"
+	@echo "make verify     - shell syntax checks + the CLI/install/watchdog/archive suites"
 	@echo "make interop    - run the tests against the real wstunnel v11 server (needs $(BIN)/interop/wstunnel)"
 
 build: build-go
@@ -59,6 +63,12 @@ $(BIN)/%/wg-user: FORCE $(SCRIPTS)/build.sh
 
 test:
 	go vet ./... && go test ./...
+
+# The race detector needs cgo (a C compiler); CI's ubuntu runner has gcc.
+# It rebuilds every package with instrumentation, so it is slower than
+# `make test` and runs as its own CI step.
+test-race:
+	go test -race ./...
 
 webui:
 	@echo "==> building Preact + TypeScript + Tailwind WebUI -> $(WEBROOT)..."
@@ -155,8 +165,10 @@ package-only: check-bins webui
 	@ls -lh $(DIST)
 
 # No Go toolchain and no built binaries required: syntax-check every script
-# with the interpreter named in its shebang, then run the shell suites that
-# Tasks 11 and 12 add (skipped while they do not exist yet).
+# with the interpreter named in its shebang, then run the shell suites (CLI,
+# installer/uninstaller, watchdog and the archive check). Every suite is named
+# explicitly and must exist: a renamed or deleted suite fails here instead of
+# being skipped, because a gate that silently disappears is worse than no gate.
 verify:
 	@echo "==> syntax checks (interpreter from the shebang)..."
 	@ok=0; fail=0; \
@@ -172,9 +184,45 @@ verify:
 	done; \
 	if [ $$fail -gt 0 ]; then echo "$$fail file(s) failed syntax"; exit 1; fi
 	@echo "==> shell tests..."
-	@for t in test/shell/cli_test.sh test/shell/install_test.sh; do \
-	    if [ -f "$$t" ]; then echo "  running $$t"; sh "$$t" || exit 1; fi; \
+	@for t in test/shell/cli_test.sh test/shell/install_test.sh test/shell/watchdog_test.sh test/shell/archive_test.sh; do \
+	    if [ -f "$$t" ]; then echo "  running $$t"; sh "$$t" || exit 1; \
+	    else echo "  MISSING: $$t (a suite may not be skipped)"; exit 1; fi; \
 	done
+	@echo "==> toolchain pin..."
+	@set -e; \
+	tv=""; \
+	if [ -f .tool-versions ]; then \
+	    tv=$$(sed -n 's/^golang[[:space:]][[:space:]]*//p' .tool-versions | head -n 1); \
+	fi; \
+	if [ ! -f .tool-versions ]; then \
+	    echo "ERROR: .tool-versions is missing; it is the source of truth for the Go pin."; \
+	    exit 1; \
+	fi; \
+	if [ -z "$$tv" ]; then \
+	    echo "ERROR: .tool-versions has no 'golang <version>' line, so .go-version cannot be checked."; \
+	    echo "       add one (e.g. 'golang 1.26.5') or fix the line that is already there."; \
+	    exit 1; \
+	fi; \
+	if [ ! -f .go-version ]; then \
+	    echo "ERROR: .go-version is missing; .tool-versions pins golang $$tv."; \
+	    echo "       create it with: printf '%s\n' '$$tv' > .go-version"; \
+	    exit 1; \
+	fi; \
+	gv=$$(cat .go-version); \
+	if [ ! -s .go-version ] || [ -z "$$gv" ]; then \
+	    echo "ERROR: .go-version is empty; it must hold the golang version from .tool-versions ($$tv)."; \
+	    echo "       fix it with: printf '%s\n' '$$tv' > .go-version"; \
+	    exit 1; \
+	fi; \
+	if [ "$$gv" != "$$tv" ]; then \
+	    echo "ERROR: Go version mismatch."; \
+	    echo "       .tool-versions golang = $$tv"; \
+	    echo "       .go-version           = $$gv"; \
+	    echo "       keep both in sync: setup-go reads .go-version, so a drift here"; \
+	    echo "       builds CI against a different toolchain than the local one."; \
+	    exit 1; \
+	fi; \
+	echo "  ok: .go-version ($$gv) matches .tool-versions golang ($$tv)"
 
 # Interoperability tests against the official wstunnel v11 server. The binary is
 # scratch (bin/interop/ is git-ignored); fetch it with the commands printed when

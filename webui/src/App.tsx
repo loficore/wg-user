@@ -133,6 +133,35 @@ const parseTransport = (lines: string[]): { state: TransportState; detail: strin
     return { state: TRANSPORT_STATES.get(m[2]) ?? 'unknown', detail: m[1] };
 };
 
+// `status` prints `last error: <text>` only while the transport is failing.
+// The text is the daemon's own sanitised message, so it may contain spaces
+// and colons; take everything after the prefix. No line means no error.
+const parseLastError = (lines: string[]): string => {
+    const line = lines.find((l) => /^last error:\s*/.test(l));
+    const m = line?.match(/^last error:\s*(.*)$/);
+    return m ? m[1].trim() : '';
+};
+
+// `status` prints `heartbeat: <N>s ago` only when the heartbeat is known
+// (an old daemon's state file has no heartbeat key at all), so a missing line
+// means "unknown", not "zero seconds old".
+const parseHeartbeatAge = (lines: string[]): number | null => {
+    const line = lines.find((l) => /^heartbeat:\s*/.test(l));
+    const m = line?.match(/^heartbeat:\s*(\d+)\s*s ago$/);
+    return m ? Number(m[1]) : null;
+};
+
+// The daemon's own threshold (WGU_HEARTBEAT_TIMEOUT): past it `status`
+// warns that the daemon may be frozen, and the watchdog restarts it. Keep
+// the card in step with the daemon so the user sees the same fact at the
+// same moment.
+//
+// 45 s is the shipped default of WGU_HEARTBEAT_TIMEOUT. The WebUI cannot
+// read the daemon's environment, so this constant is an assumption: if
+// someone overrides WGU_HEARTBEAT_TIMEOUT, the card and the daemon can
+// disagree about the same heartbeat.
+const STALE_HEARTBEAT_SECS = 45;
+
 const transportLabel = (state: TransportState | null): string => {
     switch (state) {
         case 'connected':
@@ -154,6 +183,8 @@ const Status = ({ refreshKey }: { refreshKey: number }) => {
     const [state, setState] = useState<'ok' | 'err' | 'loading'>('loading');
     const [meta, setMeta] = useState('');
     const [transport, setTransport] = useState<{ state: TransportState; detail: string } | null>(null);
+    const [lastError, setLastError] = useState('');
+    const [heartbeatAge, setHeartbeatAge] = useState<number | null>(null);
 
     useEffect(() => {
         let cancelled = false;
@@ -162,20 +193,39 @@ const Status = ({ refreshKey }: { refreshKey: number }) => {
                 const out = await ksuExec(`${MOD}/wg-user status 2>&1 || true`);
                 if (cancelled) return;
                 const running = /wg-user:\s*running/.test(out);
+                // `status` writes through log_info/log_warn, so every line
+                // arrives as `<ts> INFO  wg-user: …` (WARN on the stale
+                // warning); strip whichever level before parsing.
                 const lines = out
                     .split('\n')
-                    .map((line) => line.replace(/^\S+\s+INFO\s+wg-user:\s*/, '').trim())
+                    .map((line) => line.replace(/^\S+\s+(?:INFO|WARN|ERROR)\s+wg-user:\s*/, '').trim())
                     .filter((line) => line !== '');
                 setState(running ? 'ok' : 'err');
                 // Stopped means no transport line is printed; the transport is off.
                 setTransport(running ? parseTransport(lines) : { state: 'off', detail: '' });
-                // The Transport row shows the state (and detail), so the status
-                // line must not repeat it; the log tail stays hidden as before.
-                setMeta(lines.filter((line) => !/^(?:last log:|transport:)/.test(line)).join(' · '));
+                setLastError(running ? parseLastError(lines) : '');
+                setHeartbeatAge(running ? parseHeartbeatAge(lines) : null);
+                // The Transport row shows the state (and detail) and the two
+                // new lines show the error and heartbeat, so `meta` must not
+                // repeat them — including the daemon's raw stale warning,
+                // which says the same thing as the translated stale line.
+                // The log tail stays hidden as before.
+                setMeta(
+                    lines
+                        .filter(
+                            (line) =>
+                                !/^(?:last log:|transport:|last error:|heartbeat:|daemon heartbeat is )/.test(
+                                    line,
+                                ),
+                        )
+                        .join(' · '),
+                );
             } catch (e) {
                 if (cancelled) return;
                 setState('err');
                 setTransport({ state: 'unknown', detail: '' });
+                setLastError('');
+                setHeartbeatAge(null);
                 setMeta(errorText(e));
             }
         };
@@ -205,6 +255,16 @@ const Status = ({ refreshKey }: { refreshKey: number }) => {
                 {transport?.detail && <span class="text-slate-400 mr-2 break-all">{transport.detail}</span>}
                 <span>{transportLabel(transport?.state ?? null)}</span>
             </div>
+            {lastError && (
+                <div class="text-rose-400 text-xs mt-1 break-all">
+                    {t('transport.lastError', { msg: lastError })}
+                </div>
+            )}
+            {heartbeatAge !== null && heartbeatAge > STALE_HEARTBEAT_SECS && (
+                <div class="text-rose-400 text-xs mt-1">
+                    {t('transport.stale', { secs: heartbeatAge })}
+                </div>
+            )}
             <div class="text-slate-400 text-xs mt-1">{meta}</div>
         </Card>
     );
